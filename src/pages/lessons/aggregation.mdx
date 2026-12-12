@@ -1,0 +1,171 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "The aggregation pipeline"
+track: m
+module: m6
+meta: "about 40 minutes · MongoDB 5 and later · live playground"
+lede: "find() can filter and sort, but it can't count, total, regroup or reshape. For that MongoDB has the aggregation pipeline: a list of stages that documents flow through one after another, like an assembly line. It is MongoDB's answer to GROUP BY, and much more."
+next:
+  href: lessons/btree/
+  label: "Next sample lesson: how a B-tree index works"
+---
+
+## An assembly line for documents
+
+A pipeline is an array of **stages**. Each stage takes the documents coming out of the previous one, does one job, and passes its output on:
+
+```js
+db.loans.aggregate([
+  { $match:   { returned: { $ne: null } } },          // keep returned loans
+  { $group:   { _id: "$book.genre",                   // one group per genre
+                loans: { $sum: 1 },
+                avgDays: { $avg: "$days" } } },
+  { $sort:    { loans: -1, _id: 1 } },                // busiest first
+  { $project: { _id: 0, genre: "$_id", loans: 1,      // tidy the output
+                avgDays: { $round: ["$avgDays", 1] } } }
+])
+```
+
+The collection is never changed. The pipeline only reads it and builds new documents as it goes.
+
+## The library, as documents
+
+In MongoDB the library is modelled differently from the SQL version. A loan document **embeds** a small copy of what you usually want with it, so most questions need no join:
+
+```js
+{
+  _id: 6,
+  book:   { id: 3, title: "One Hundred Years of Solitude", genre: "Fiction" },
+  member: { id: 3, name: "Nusrat Jahan", city: "Dhaka" },
+  loaned:   ISODate("2026-10-05T00:00:00Z"),
+  returned: ISODate("2026-10-30T00:00:00Z"),
+  days: 25
+}
+```
+
+Copying a book's title into each loan is a deliberate trade: faster reads, at the cost of updating the copies if a title ever changes. Titles almost never change, so it's a good trade here. This is the **extended reference** pattern from MongoDB 5.
+
+## Follow the documents
+
+Pick each stage to see exactly what comes out of it. Watch the document count fall at $match and collapse at $group.
+
+<div class="pipeviz"></div>
+
+## The stages you'll use most
+
+| Stage | What it does | SQL equivalent |
+|---|---|---|
+| `$match` | Keeps documents that match a filter, using the same syntax as `find()` | `WHERE`, or `HAVING` after a group |
+| `$group` | Makes one output document per distinct `_id`, with accumulators | `GROUP BY` with aggregates |
+| `$sort` | Orders documents. `1` is ascending, `-1` descending | `ORDER BY` |
+| `$project` | Keeps, drops, renames and computes fields | The column list in `SELECT` |
+| `$addFields` (alias `$set`) | Adds or replaces fields, keeping all the others | `SELECT *, expr AS x` |
+| `$unwind` | Makes one copy of a document per element of an array | Joining to a child table |
+| `$limit` and `$skip` | Keeps the first n, or skips n | `LIMIT` and `OFFSET` |
+| `$count` | Replaces everything with one document holding a count | `SELECT COUNT(*)` |
+| `$lookup` | Pulls in matching documents from another collection | `LEFT JOIN` (Aggregation in depth, MongoDB 7) |
+
+Inside stages, a string that starts with `$`, such as `"$member.city"`, is a **field path**: the value of that field in the current document. Dots reach into embedded documents.
+
+## Grouping in detail
+
+`$group` is where the counting happens. Its `_id` says what to group by, and every other field must be an **accumulator**:
+
+```js
+db.loans.aggregate([
+  { $group: {
+      _id: "$member.name",            // group key: one output per member
+      loans:   { $sum: 1 },           // add 1 per document = count
+      totalDays: { $sum: "$days" },   // add up a field (nulls are ignored)
+      first:   { $min: "$loaned" },   // earliest date
+      titles:  { $push: "$book.title" } // collect values into an array
+  } }
+])
+```
+
+| Accumulator | Gives |
+|---|---|
+| `$sum` | A total. `$sum: 1` counts documents |
+| `$avg` | The average, ignoring missing and null values |
+| `$min` and `$max` | The smallest or largest value |
+| `$first` and `$last` | The value from the first or last document in the group, so sort first |
+| `$push` | An array of every value |
+| `$addToSet` | An array of distinct values |
+| `$count` | The number of documents, written `{ $count: {} }` |
+
+Group by `null` to put everything in one group, and by a document to group on several fields: `_id: { city: "$member.city", genre: "$book.genre" }`.
+
+## Unwinding arrays
+
+Books carry an array of `tags`. To count tags you first need one document per tag:
+
+```js
+db.books.aggregate([
+  { $unwind: "$tags" },                          // "Pride and Prejudice" becomes 3 documents
+  { $group: { _id: "$tags", books: { $sum: 1 } } },
+  { $sort: { books: -1 } }
+])
+```
+
+A book with an empty or missing `tags` array produces **no** documents from `$unwind`. Add `preserveNullAndEmptyArrays: true` (in the long form, `{ $unwind: { path: "$tags", preserveNullAndEmptyArrays: true } }`) to keep it.
+
+## Try it yourself
+
+A MongoDB-style shell running in your browser, with `db.books`, `db.members` and `db.loans` loaded. Type `find()`, `aggregate()`, `countDocuments()`, `distinct()`, inserts, updates or deletes, and press Run. The result of the last statement is printed.
+
+<div class="mongopg" data-title="Library shell" data-code='db.loans.aggregate([\n  { $match: { returned: null } },\n  { $group: { _id: "$member.name", out: { $sum: 1 }, books: { $push: "$book.title" } } },\n  { $sort: { out: -1 } }\n])'></div>
+
+Things to try:
+
+- `db.books.distinct("genre")`
+- Group loans by `{ $month: "$loaned" }` to see which month was busiest.
+- Put the `$sort` before the `$group` and see what changes. (Nothing useful: grouping doesn't keep order.)
+
+## Habits that keep pipelines fast
+
+1. **Filter first.** A `$match` at the start can use an index and shrinks the work for every later stage. MongoDB's optimiser moves some stages around for you, but don't rely on it.
+2. **Project late, or not at all.** MongoDB works out which fields later stages need. An early `$project` mainly makes the pipeline harder to read.
+3. **Watch memory.** Each stage may use up to 100 MB of RAM. Bigger `$group` and `$sort` stages spill to disk, which is allowed by default from MongoDB 6.0, but they get much slower.
+4. **Check the plan.** `db.loans.explain().aggregate([...])` shows whether the first stage used an index (Indexes in MongoDB, MongoDB 8).
+
+## Coming from SQL
+
+If the loans were one flat SQL table with a `member_city` column, you'd write:
+
+```sql
+SELECT member_city AS _id, COUNT(*) AS loans
+FROM loans
+WHERE returned IS NULL
+GROUP BY member_city
+HAVING COUNT(*) > 1
+ORDER BY loans DESC;
+```
+
+The pipeline version:
+
+```js
+db.loans.aggregate([
+  { $match: { returned: null } },                          // WHERE
+  { $group: { _id: "$member.city", loans: { $sum: 1 } } },  // GROUP BY
+  { $match: { loans: { $gt: 1 } } },                        // HAVING
+  { $sort: { loans: -1 } }                                  // ORDER BY
+])
+```
+
+Same idea, written in the order it runs. SQL is written `SELECT` first but runs `FROM`, `WHERE`, `GROUP BY`, `HAVING`, `SELECT`, `ORDER BY`. A pipeline is simply written in running order.
+
+## Check yourself
+
+<div class="quiz" data-q="aggregation"></div>
+
+## Challenges
+
+Each challenge runs on a fresh copy of the data. Field names matter here, because in MongoDB they are part of the result.
+
+<div class="mongoch" data-c="a1"></div>
+<div class="mongoch" data-c="a2"></div>
+<div class="mongoch" data-c="a3"></div>
+<div class="mongoch" data-c="a4"></div>
+<div class="mongoch" data-c="a5"></div>
+
+<div class="callout"><p class="ct">About this playground</p><p>The shell runs on <a href="https://github.com/kofrasa/mingo">Mingo</a>, a JavaScript implementation of MongoDB's query and aggregation language. It covers everything in this lesson, but it is not a real server: there are no indexes, transactions or explain plans here. For those, use a free MongoDB Atlas cluster or a local install (Basics 6).</p></div>

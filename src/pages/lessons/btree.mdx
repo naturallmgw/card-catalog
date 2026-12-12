@@ -1,0 +1,185 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "B-tree indexes"
+track: k
+module: k4
+meta: "about 45 minutes · take after SQL 15 · live B+ tree and SQLite playground"
+lede: "Ask for one row out of ten million and a good database answers in under a millisecond. It isn't magic and it isn't a faster disk. It's a B-tree, the data structure behind almost every index in MySQL, PostgreSQL, SQLite and MongoDB. Build one, break it with splits, and see why it stays so shallow."
+next:
+  href: lessons/joins/
+  label: "Another sample lesson: joining tables"
+---
+
+## The problem: one row in ten million
+
+A database stores tables in **pages**: fixed-size blocks, 16 KB in MySQL's InnoDB, 8 KB in PostgreSQL, 4 KB by default in SQLite. The disk and the operating system only ever move whole pages. So the honest way to measure a query isn't rows or seconds, it's **pages read**.
+
+Without an index, this has to read every page of the table, because the matching member could be anywhere:
+
+```sql
+SELECT * FROM members WHERE email = 'ayesha@example.com';
+```
+
+Ten million rows of about 200 bytes is roughly 140,000 pages. Even with all of them in memory that is a lot of work, and from disk it takes seconds. A **full table scan** is fine for small tables and terrible for large ones.
+
+## The idea: sorted cards and signposts
+
+A library card catalogue solves exactly this problem. Cards are kept in sorted order, so you never read them all. The drawer labels tell you which drawer, guide cards inside tell you which section, and you only flip through a handful of cards at the end.
+
+A B-tree is that catalogue as a data structure:
+
+- **Leaf pages** hold the keys in sorted order, each pointing at its row. In a **B+ tree**, the variant databases actually use, every key lives in a leaf and the leaves are linked left to right.
+- **Inner pages** hold only signposts: copies of keys that say "everything smaller goes left, everything at least this big goes right".
+- The single page at the top is the **root**. Every search starts there.
+
+Three rules keep it fast, whatever you insert:
+
+1. Every leaf is the same distance from the root, so every lookup costs the same.
+2. Every page except the root is at least half full, so no space is wasted.
+3. A page that gets too full **splits** in two, and the split is reported to its parent.
+
+## Play with a real one
+
+Each box is one page. Real pages hold hundreds of keys; these hold three to five so you can see the shape. Try these in order:
+
+1. **Search for 61.** Count the pages it reads: one per level.
+2. **Search for 62.** Not found, yet still only one page per level. No scan needed to prove it isn't there.
+3. **Range scan from 20 to 50.** It finds 20 once, then walks right along the linked leaves.
+4. **Insert 44, 45, 46 and then 43.** The leaf fills up, and the fourth insert overfills it: watch it split, and see the new signpost appear in its parent.
+5. **Press "10 keys in order" a few times**, then Reset and press "10 random keys" a few times. Compare the leaves: sequential inserts leave pages packed, random ones leave many pages half empty.
+
+<div class="btree"></div>
+
+## Why it stays so shallow
+
+The trick is **fan-out**. A 16 KB inner page with 8-byte keys holds over a thousand signposts, so each level multiplies the reach by a thousand. Move the sliders:
+
+<div class="calc"></div>
+
+Three or four levels cover billions of rows, and databases keep the top levels in memory all the time because every search uses them. That is why a lookup by primary key usually costs **one or two real disk reads**, even in a huge table.
+
+## Inserting, and why the key you choose matters
+
+New keys always go into the leaf where they belong in sorted order. If that leaf is full, it splits:
+
+- **Increasing keys** (AUTO_INCREMENT, SERIAL, timestamps) always land on the rightmost leaf. That page stays in memory, fills up completely and splits neatly. MySQL even recognises the pattern and splits so the old page stays full.
+- **Random keys** (UUID version 4, hashes, email addresses) land on a random leaf every time. Each insert may need a page that isn't in memory, and splits leave pages half full all over the tree. On a big table this can make inserts several times slower and the index noticeably larger.
+
+If you need globally unique ids, time-ordered ones such as **UUIDv7** or ULID keep the "always insert at the right" behaviour.
+
+Deletes do the reverse: a page that falls below half full borrows keys from a neighbour or merges with it. Many databases skip merging and leave the space for future inserts.
+
+## How each database uses B-trees
+
+| Database | Table storage | Secondary index leaves hold |
+|---|---|---|
+| MySQL (InnoDB) | The table **is** a B+ tree on the primary key: the leaves hold the whole rows. This is a **clustered index** | The primary key value, so a lookup does a second search in the clustered index |
+| PostgreSQL | Rows sit in an unordered **heap** file. Every index, including the primary key, is a separate B-tree | A pointer to the row's page and position (its `ctid`) |
+| SQLite | Each table is a B-tree keyed on the hidden `rowid`, unless it is declared `WITHOUT ROWID` | The indexed columns plus the `rowid` |
+| MongoDB (WiredTiger) | Documents are stored in a B-tree keyed by an internal record id | The record id. The `_id` index is just one of these |
+
+One consequence: in InnoDB a long primary key, such as a 36-character UUID string, is copied into **every** secondary index entry, making all of them bigger.
+
+## Composite indexes and the leftmost prefix
+
+An index on several columns sorts by the first, then by the second within equal firsts, just like a phone book sorted by last name, then first name:
+
+```sql
+CREATE INDEX idx_loans_member_date ON loans (member_id, loaned);
+```
+
+| Query condition | Uses the index? |
+|---|---|
+| `WHERE member_id = 3` | Yes: jump to member 3's section |
+| `WHERE member_id = 3 AND loaned >= '2026-11-01'` | Yes, even better: jump to member 3, then to November |
+| `WHERE member_id = 3 ORDER BY loaned` | Yes, and no sort needed: the rows come out in date order |
+| `WHERE loaned >= '2026-11-01'` | Not for seeking: dates are only sorted *within* each member |
+
+That is the **leftmost prefix rule**. If an index also contains every column a query needs, the database can answer from the index alone without visiting the table. That's a **covering index**, shown as "Using index" in MySQL's EXPLAIN and as an Index Only Scan in PostgreSQL.
+
+## When an index doesn't help
+
+- **The condition wraps the column in a function.** `WHERE YEAR(loaned) = 2026` can't seek; `WHERE loaned >= '2026-01-01' AND loaned < '2027-01-01'` can.
+- **The pattern starts with a wildcard.** `LIKE 'Mor%'` can seek; `LIKE '%son'` can't, because the index is sorted from the first letter.
+- **Too many rows match.** If a condition matches a large share of the table, the optimiser may decide a full scan is cheaper than thousands of index lookups, and it is often right. Core 8 explains how it decides.
+- **Every index costs you on writes.** Each insert, update and delete must also change every index on the table. Index what you query, not everything.
+
+## See it in SQLite
+
+This playground adds a `readings` table with **200,000 rows** to the library. Run it as it is and note the time and the plan, which will say `SCAN readings`. Then run this line on its own and run the original query again:
+
+```sql
+CREATE INDEX idx_readings_sensor ON readings(sensor);
+```
+
+The plan changes to `SEARCH readings USING INDEX idx_readings_sensor (sensor=?)`, and the time should drop sharply.
+
+<div class="sqlpg" data-extra="big" data-title="Index playground: 200,000 readings" data-sql="-- 200,000 sensor readings. Which ones came from sensor 42?\nSELECT COUNT(*), ROUND(AVG(value), 2) FROM readings WHERE sensor = 42;\n\nEXPLAIN QUERY PLAN\nSELECT COUNT(*), ROUND(AVG(value), 2) FROM readings WHERE sensor = 42;"></div>
+
+More to try once the index exists:
+
+- `EXPLAIN QUERY PLAN SELECT * FROM readings WHERE sensor + 0 = 42;` The `+ 0` hides the column inside an expression. Which plan do you get?
+- `EXPLAIN QUERY PLAN SELECT sensor FROM readings WHERE sensor BETWEEN 10 AND 20;` Look for `COVERING INDEX`.
+- `DROP INDEX idx_readings_sensor;` and time the query again.
+
+## Check yourself
+
+<div class="quiz" data-q="btree"></div>
+
+## Exercises
+
+### 1. Draw the splits
+
+With at most 3 keys per page, insert 10, 20, 30, 40, 50, 60 in that order into an empty B+ tree. Draw the tree after each split. Then check yourself in the live tree above: set Keys per page to 3, press Reset, and compare.
+
+<details>
+<summary>Show the answer</summary>
+
+- 10, 20, 30 fill the first leaf: `[10 20 30]`.
+- 40 overflows it: the leaf splits into `[10 20]` and `[30 40]`, and a new root `[30]` appears above them.
+- 50 goes into the right leaf: `[30 40 50]`.
+- 60 overflows that leaf: it splits into `[30 40]` and `[50 60]`, and 50 goes up, so the root becomes `[30 50]` over three leaves `[10 20]`, `[30 40]`, `[50 60]`.
+
+Notice that every split happened on the rightmost leaf, and the left leaves were never touched again. That's the increasing-key pattern.
+
+</details>
+
+### 2. Count the reads
+
+An InnoDB table has 500 million rows and a BIGINT primary key. Inner pages hold about 1,200 keys and each leaf holds about 70 rows. How many levels does the clustered index have? How many pages does a primary-key lookup read if the top two levels are cached?
+
+<details>
+<summary>Show the answer</summary>
+
+500,000,000 ÷ 70 ≈ 7.1 million leaves. One level of 1,200-way inner pages covers 1,200 leaves, two cover 1.44 million, three cover 1.7 billion. So: 3 inner levels plus the leaves makes **4 levels**. With the root and the level below it in memory, a lookup reads **2 pages** from disk: one inner page and one leaf. You can check it in the calculator with 16 KB pages, 8-byte keys and rows of about 200 bytes.
+
+</details>
+
+### 3. Seek or scan?
+
+The table `loans` has an index on `(member_id, loaned)`. For each query, say whether the index can be used to seek, and why.
+
+```sql
+-- A
+SELECT * FROM loans WHERE member_id = 5 AND loaned > '2026-10-01';
+-- B
+SELECT * FROM loans WHERE loaned > '2026-10-01';
+-- C
+SELECT member_id, loaned FROM loans WHERE member_id IN (1, 2) ORDER BY member_id, loaned;
+-- D
+SELECT * FROM loans WHERE member_id = 5 OR loaned > '2026-10-01';
+```
+
+<details>
+<summary>Show the answer</summary>
+
+- **A**: yes, both columns, in order: seek to member 5, then to October.
+- **B**: no seek. `loaned` is the second column, so it is only sorted within each member. The database might still scan the whole index instead of the table if that's smaller.
+- **C**: yes, and it's covering: two short range reads, already in the right order, without touching the table.
+- **D**: not with this index alone. The `OR` means rows can match on `loaned` for any member. Some databases combine two indexes for this (MySQL's index merge, PostgreSQL's bitmap OR), but only if there is also an index that starts with `loaned`.
+
+</details>
+
+### 4. Build it
+
+The live tree above is about 150 lines of JavaScript. Write your own B+ tree in any language with `insert`, `search` and `range`. Test it by inserting a million random keys and checking that every leaf is at the same depth and every page except the root is at least half full. Core 15 turns this into an on-disk index.

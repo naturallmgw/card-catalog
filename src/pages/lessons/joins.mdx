@@ -1,0 +1,173 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Joining tables"
+track: s
+module: s6
+meta: "about 40 minutes · works in MySQL, PostgreSQL and SQLite · live playground"
+lede: "A well-designed database keeps each fact in one place, so the answer to almost any real question is spread across several tables. A join puts the pieces back together. Learn the four kinds, watch them happen row by row, and avoid the mistakes that quietly give wrong answers."
+next:
+  href: lessons/aggregation/
+  label: "Next sample lesson: the MongoDB aggregation pipeline"
+---
+
+## Why the data is split up
+
+The library keeps four tables. A loan doesn't copy the member's name or the book's title; it stores their **ids**. That way a member who changes their name is changed in one row, not in every loan they ever made.
+
+| Table | One row is | Points to |
+|---|---|---|
+| `authors` | a writer | nothing |
+| `books` | a title we hold | `author_id` → `authors.id` |
+| `members` | a library card | nothing |
+| `loans` | one book borrowed once | `book_id` → `books.id`, `member_id` → `members.id` |
+
+Columns like `book_id` are **foreign keys**: they hold the primary key of a row in another table. A join follows those pointers. (Normalising data like this is Basics 5.)
+
+## Your first join
+
+"Show each loan with the member's name" needs `loans` and `members` together:
+
+```sql
+SELECT m.name, l.loaned, l.returned
+FROM loans l
+JOIN members m ON m.id = l.member_id;
+```
+
+Read it as: *for each loan `l`, find the member `m` whose `id` equals the loan's `member_id`, and glue the two rows together.*
+
+- `loans l` and `members m` give each table a short **alias**. Once a table has an alias, use it everywhere in the query.
+- `ON` says which rows belong together. It is almost always "foreign key equals primary key".
+- `JOIN` on its own means `INNER JOIN`.
+
+You can keep going. Each extra `JOIN` brings in one more table:
+
+```sql
+SELECT m.name, b.title, a.name AS author, l.loaned
+FROM loans l
+JOIN members m ON m.id = l.member_id
+JOIN books   b ON b.id = l.book_id
+JOIN authors a ON a.id = b.author_id
+ORDER BY l.loaned;
+```
+
+## Watch a join happen
+
+Here are three members and four loans, cut down so you can follow every row. Loan 16 points at member 7, who isn't in the table: it is a dangling row of the kind a foreign key would normally prevent, put here so you can see what RIGHT and FULL joins do with it. Pick a join type and step through.
+
+<div class="joinviz"></div>
+
+<div class="callout"><p class="ct">About those circles</p><p>Join diagrams are usually drawn as overlapping circles. They're a helpful memory aid for which rows survive, but a join isn't a set operation: it builds <strong>new, wider rows</strong> by pairing rows up, and one row can pair with many. The visualiser shows what really happens.</p></div>
+
+## The kinds of join
+
+| Join | Keeps | Use it for |
+|---|---|---|
+| `INNER JOIN` | Only pairs that match | Most everyday questions: loans with their books |
+| `LEFT JOIN` | Every row from the left table, with NULLs where nothing matches | "All members, and their loans if they have any"; finding things that have no match |
+| `RIGHT JOIN` | Every row from the right table | The same as LEFT with the tables swapped. Most people only ever write LEFT |
+| `FULL JOIN` | Every row from both sides | Comparing two lists to see what's missing from each |
+| `CROSS JOIN` | Every row paired with every row, no condition | Generating combinations, such as every size with every colour |
+| Self join | A table joined to itself under two aliases | Pairs within one table: members who borrowed the same book |
+
+## Try it yourself
+
+This is a real SQLite database running in your browser, loaded with the whole library. Change the query and press Run, or pick a table to see its rows. Nothing you do here can break anything; **Reset data** puts it all back.
+
+<div class="sqlpg" data-title="Library playground" data-sql="SELECT m.name, b.title, l.loaned, l.returned\nFROM loans l\nJOIN members m ON m.id = l.member_id\nJOIN books b ON b.id = l.book_id\nORDER BY m.name, l.loaned;"></div>
+
+Things to try:
+
+- Change `JOIN members` to `LEFT JOIN` and start from `members` instead of `loans`. Where does Sam Lee appear?
+- Join `books` to `authors` with a LEFT JOIN. Which book has no author, and why?
+- Remove the `ON` line from a join. What happens to the number of rows?
+
+## Three mistakes that give wrong answers silently
+
+### 1. A WHERE condition that undoes your LEFT JOIN
+
+You want every member with their *returned* loans, keeping members who have none:
+
+```sql
+-- Wrong: Sam vanishes
+SELECT m.name, l.id
+FROM members m
+LEFT JOIN loans l ON l.member_id = m.id
+WHERE l.returned IS NOT NULL;
+
+-- Right: the condition belongs to the join
+SELECT m.name, l.id
+FROM members m
+LEFT JOIN loans l ON l.member_id = m.id AND l.returned IS NOT NULL;
+```
+
+`WHERE` runs after the join and throws away every row where the condition isn't true, including the NULL rows the LEFT JOIN worked to keep. Conditions on the **right-hand table** of a LEFT JOIN go in `ON`.
+
+### 2. Counting after rows multiplied
+
+Joins repeat a row once per match. That's what you want for a list, but it breaks sums:
+
+```sql
+-- How many copies does each author have on the shelves?
+SELECT a.name, SUM(b.copies)
+FROM authors a
+JOIN books b ON b.author_id = a.id
+JOIN loans l ON l.book_id = b.id   -- this join multiplies the books
+GROUP BY a.name;
+```
+
+Toni Morrison owns 3 copies (Beloved 2, Song of Solomon 1), but Beloved was borrowed once and Song of Solomon never, so the join keeps just one row and the query says 2. Popular books get counted again for every loan instead. If a number looks too big or too small, check whether a join added or removed rows before you aggregated. Count before joining, or use `COUNT(DISTINCT ...)`.
+
+### 3. A missing or wrong ON
+
+Join on the wrong column, such as `ON b.id = l.member_id`, and SQL happily returns nonsense, because ids are all just numbers. Leave the condition out and, in MySQL, you get every loan paired with every book: 15 × 17 = 255 rows. Always check that the row count makes sense.
+
+## MySQL and PostgreSQL differences
+
+| | MySQL | PostgreSQL |
+|---|---|---|
+| `FULL JOIN` | Not supported. Combine a LEFT JOIN and a RIGHT JOIN with `UNION` | Supported |
+| `JOIN` with no `ON` | Allowed, and acts as a CROSS JOIN | Syntax error, which is safer |
+| `USING (col)` | Supported | Supported |
+| `LATERAL` subqueries | From MySQL 8.0.14 | Supported |
+| Join methods | Nested loop, plus hash join from 8.0.18 | Nested loop, hash join and merge join |
+
+A FULL JOIN in MySQL:
+
+```sql
+SELECT m.name, l.id FROM members m LEFT  JOIN loans l ON l.member_id = m.id
+UNION
+SELECT m.name, l.id FROM members m RIGHT JOIN loans l ON l.member_id = m.id;
+```
+
+`USING (member_id)` is shorthand for `ON a.member_id = b.member_id` when both columns share a name. Avoid `NATURAL JOIN`, which joins on *every* column with the same name: add a `name` column to two tables one day and your query silently changes meaning.
+
+## How the database actually does it
+
+You describe *what* to combine; the database chooses *how*. The three classic methods:
+
+- **Nested loop**: for each row on one side, look up matches on the other. Fast when the inner lookup uses an index. This is why you should index foreign-key columns such as `loans.member_id`.
+- **Hash join**: build a hash table from the smaller side, then stream the bigger side past it. Good for large joins with no useful index.
+- **Merge join**: sort both sides on the join key and walk them together, like merging two sorted card decks.
+
+`EXPLAIN` shows which one was picked. Core 7 builds all three, and Core 8 shows how the optimiser chooses.
+
+## Check yourself
+
+<div class="quiz" data-q="joins"></div>
+
+## Challenges
+
+Each one runs against its own fresh copy of the library and checks your result against the answer. Column names don't matter; the rows do.
+
+<div class="sqlch" data-c="j1"></div>
+<div class="sqlch" data-c="j2"></div>
+<div class="sqlch" data-c="j3"></div>
+<div class="sqlch" data-c="j4"></div>
+<div class="sqlch" data-c="j5"></div>
+
+<details>
+<summary>Why does challenge 3 need COUNT(b.id)?</summary>
+
+Isaac Asimov has no books in the library. A LEFT JOIN keeps him as one row with NULL in every `books` column. `COUNT(*)` counts that row and says 1; `COUNT(b.id)` skips NULLs and says 0. And Beowulf, whose author is unknown, doesn't appear at all, because the query starts from `authors`.
+
+</details>

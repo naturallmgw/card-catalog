@@ -1,0 +1,106 @@
+---
+import Base from '../layouts/Base.astro';
+import { T, ALL, LEVELS, label, byId } from '../data/curriculum.js';
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+const lessons = ALL.filter((m) => m.lesson);
+const paths = [
+  { name: 'Web developer', c: 'var(--c-s)', p: 'Enough to build and ship apps that store data properly and safely.', ids: ['f1','f3','f4','s1','s2','s5','s6','s9','s11','s12','p1','p2','p3'] },
+  { name: 'Data analyst', c: 'var(--c-m)', p: 'Answer questions with data: filtering, joining, grouping and window functions.', ids: ['f1','f2','s1','s2','s3','s4','s5','s6','s7','s13','s14','d10'] },
+  { name: 'Backend engineer', c: 'var(--c-x)', p: 'Design schemas that last, pick the right database and keep it fast.', ids: ['f5','s10','s12','s15','d8','m5','m8','x2','x9','p4','p5','k10'] },
+  { name: 'Database internals', c: 'var(--c-k)', p: 'For the curious: how a database engine is built, ending with your own.', ids: ['k1','k2','k3','k4','k5','k7','k8','k9','k10','k11','k12','k15'] },
+];
+---
+<Base title="Card Catalog · Learn databases from the first query to the core">
+<section class="hero"><div class="wrap">
+  <div>
+    <p class="kicker">SQL · MySQL · PostgreSQL · MongoDB · and the core</p>
+    <h1>Learn databases, <em>card by card.</em></h1>
+    <p class="sub">A complete course in databases, filed like a library catalogue. Start with your first query, work through MySQL, PostgreSQL and MongoDB, then open the machine and see how a database stores, finds and protects your data.</p>
+    <div class="cta">
+      <a class="btn pri" href="#catalog">Open the catalog</a>
+      <a class="btn" href={`${base}lessons/joins/`}>Try a lesson with a live playground</a>
+    </div>
+  </div>
+  <div class="deck" id="deck" aria-label="Example queries in different database languages, with their results">
+    <div class="ic back1" aria-hidden="true"></div>
+    <div class="ic back2" aria-hidden="true"></div>
+    <div class="ic front">
+      <div class="ichd"><span class="lang">MySQL</span><span class="no">Card 1 of 5</span></div>
+      <div class="typed" aria-live="off"></div>
+    </div>
+    <div class="slip"><table aria-label="Result"></table><span class="stampx"></span></div>
+  </div>
+</div></section>
+
+<div class="wrap stats">
+  <div class="due">
+    <div><b>{T.length}</b><span>drawers</span></div>
+    <div><b>{ALL.length}</b><span>index cards</span></div>
+    <div><b>{lessons.length}</b><span>full lessons so far</span></div>
+    <div><b>2</b><span>live playgrounds in your browser</span></div>
+  </div>
+</div>
+
+<section class="sec"><div class="wrap">
+  <p class="eyebrow">How it works</p>
+  <h2>Pull a card. Run it. Stamp it.</h2>
+  <div class="how">
+    <div class="ic"><h3><span class="n">1</span> Pull a card</h3><p>Each card is one topic, with what it covers and what you'll build. The tab shows the level, from beginner to internals.</p></div>
+    <div class="ic"><h3><span class="n">2</span> Run it live</h3><p>Lessons have real databases running in your browser. Change a query, press Run, and check your answers to the challenges.</p></div>
+    <div class="ic"><h3><span class="n">3</span> Stamp it done</h3><p>Mark a card done and it gets a stamp. Each drawer counts your progress, and this browser remembers it.</p></div>
+  </div>
+</div></section>
+
+<section class="sec"><div class="wrap">
+  <p class="eyebrow">Not sure where to start?</p>
+  <h2>Four reading lists</h2>
+  <p class="lead">Foundations come first for everyone. After that, follow a list or just open a drawer.</p>
+  <div class="paths">
+    {paths.map((p) => (
+      <div class="path" style={`--pc:${p.c}`}>
+        <h3>{p.name}</h3>
+        <p>{p.p}</p>
+        <ol>{p.ids.map((id) => <li><a href={`#m-${id}`} title={byId[id].title}>{label(id)}</a></li>)}</ol>
+      </div>
+    ))}
+  </div>
+</div></section>
+
+<section class="sec" id="catalog"><div class="wrap">
+  <p class="eyebrow">The catalog</p>
+  <h2>Seven drawers, {ALL.length} cards</h2>
+  <p class="lead">Every card stands for one module. Cards with a coloured outline already have a full lesson. In the core drawer, each card names the card to take first.</p>
+  <div class="cabinet">
+    <div class="cab-tools"><button type="button" id="openall">Open all drawers</button><button type="button" id="closeall">Close all</button></div>
+    {T.map((t, ti) => (
+      <details class={`drawer tr-${t.id}`} id={`track-${t.id}`} open={ti === 0} style={`--tc:var(--c-${t.id})`}>
+        <summary>
+          <span class="lab"><span class="let">{t.letter}</span><span><span class="ln">{t.name}</span><span class="lc">Drawer {t.letter} · {t.mods.length} cards</span></span></span>
+          <span class="pull" aria-hidden="true"></span>
+          <span class="prog" data-t={t.id}><span class="pt">0 of {t.mods.length} done</span><span class="bar"><i></i></span></span>
+        </summary>
+        <div class="tray">
+          <p class="blurb">{t.blurb}</p>
+          <div class="cards">
+            {t.mods.map(([id, title, lv, topics, build, lesson, after]) => (
+              <article class={`mod${lesson ? ' ready' : ''}`} id={`m-${id}`} data-lv={lv}>
+                <span class="tab">{LEVELS[lv][0]}</span>
+                <span class="cn">{label(id)}</span>
+                <h3>{title}</h3>
+                <p class="tp">{topics}.</p>
+                <p class="bd"><b>Build:</b> {build}.</p>
+                {after && <p class="af">Take after <a href={`#m-${after}`}>{label(after)}: {byId[after].title}</a></p>}
+                <div class="ft">
+                  {lesson ? <a class="open" href={`${base}lessons/${lesson}/`}>Read the lesson →</a> : <span class="plan">Lesson coming</span>}
+                  <button class="done" type="button" data-m={id} aria-pressed="false">Mark done</button>
+                </div>
+                <span class="stamp" aria-hidden="true">DONE</span>
+              </article>
+            ))}
+          </div>
+        </div>
+      </details>
+    ))}
+  </div>
+</div></section>
+</Base>
