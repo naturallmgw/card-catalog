@@ -1,0 +1,137 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Choosing a database"
+track: x
+module: x9
+meta: "about 45 minutes · matching databases to jobs, polyglot persistence, a decision checklist, common mistakes · comparison table in the SQL playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "You've now met relational, document, key-value, wide-column, graph, search, time-series and vector databases. Choosing between them is mostly about the questions your app asks, how much data and traffic it has, and what your team can run. Learn a checklist that leads to a defensible choice, when one system should use several databases, and the mistakes teams make most often."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const DBS = `CREATE TABLE dbs (name TEXT PRIMARY KEY, model TEXT, multi_row_txn TEXT, joins TEXT, writes_scale_out TEXT, embedded TEXT, best_for TEXT);
+INSERT INTO dbs VALUES
+ ('PostgreSQL','relational','yes','yes','with extensions','no','most apps; complex queries; extensions for JSON, search, vectors, time series'),
+ ('MySQL','relational','yes','yes','with tools','no','web apps; read-heavy workloads; huge hosting ecosystem'),
+ ('SQLite','relational','yes','yes','no','yes','apps, games and devices storing local data'),
+ ('MongoDB','document','yes','limited','yes','no','evolving document-shaped data; flexible schemas'),
+ ('Redis','key-value','limited','no','yes','no','caches, sessions, counters, leaderboards, queues'),
+ ('Cassandra','wide-column','no','no','yes','no','huge write volumes with known queries, across regions'),
+ ('DynamoDB','key-value','yes','no','yes','no','serverless apps with known access patterns'),
+ ('Neo4j','graph','yes','yes','limited','no','deep relationship queries: networks, fraud, recommendations'),
+ ('Elasticsearch','search','no','no','yes','no','relevance-ranked search, logs, facets'),
+ ('TimescaleDB','time-series','yes','yes','with extensions','no','metrics and sensor data with SQL'),
+ ('DuckDB','analytics','yes','yes','no','yes','analytics on files and local data');`;
+
+## The picture
+
+<Fig name="x9-choose" wide caption="Start from what the app needs, and each kind of need points to a kind of database. Most apps need the first column, and add a second database only for a job the first does badly." />
+
+Three ideas carry this lesson:
+
+1. **Start relational unless you have a reason not to.** PostgreSQL or MySQL handle more workloads, and more data, than most teams will ever have.
+2. **Choose by access patterns, scale and team,** not by fashion: what questions, how many per second, how much data, and who will run it at 3 a.m.
+3. **Several databases in one system is normal,** each for what it's good at, with one source of truth and the others fed from it.
+
+## A decision checklist
+
+1. **What questions does the app ask?** List the top ten queries. Joins, reports and ad-hoc questions favour relational; known key lookups favour key-value and wide-column; relevance favours search; relationships many steps deep favour graph.
+2. **What consistency do you need?** Money, stock and bookings need transactions and constraints. Likes and view counts can be eventually consistent.
+3. **How big, how fast?** Rows and growth per year; reads and writes per second at peak. One well-tuned PostgreSQL server handles thousands of transactions a second and terabytes of data.
+4. **How does the data change shape?** Stable, related entities suit tables; varied, nested, self-contained records suit documents (and PostgreSQL's `jsonb` covers a lot of that).
+5. **Where does it run?** Embedded on a device (SQLite), one region, many regions, serverless.
+6. **Who runs it?** Managed services (**Practice 7**) cut operations work; a database nobody on the team knows is a risk.
+7. **What does it cost?** Licence, hosting, and per-request pricing as you grow.
+
+## Polyglot persistence
+
+A typical growing app:
+
+- **PostgreSQL** as the source of truth for users, orders and payments
+- **Redis** as a cache and for sessions and rate limits
+- **Elasticsearch or OpenSearch** for product search, fed by change data capture
+- **A warehouse** (BigQuery, Snowflake, ClickHouse, DuckDB) for reports, fed nightly or by streaming
+
+Every extra database is another thing to secure, back up, monitor and keep in sync. Add one when a real problem demands it, not before.
+
+## Common mistakes
+
+- **Choosing NoSQL "for scale"** at 10,000 users, then rebuilding joins in application code.
+- **Choosing relational and then storing everything as one JSON blob**, getting the downsides of both.
+- **Using the search engine or the cache as the source of truth**, and losing data in a restart.
+- **Picking by benchmark** on a workload unlike yours.
+- **Ignoring operations:** backups, upgrades and failover are part of the choice (**Practice 5, 6**).
+- **Designing without the access patterns**, then discovering the most important screen needs a full scan.
+
+<Callout kind="tip" title="Write it down">
+Keep a short decision record: the options you considered, the requirements that mattered, what you chose and why, and what would make you revisit it. Future you, and every new teammate, will thank you.
+</Callout>
+
+## Try it
+
+The playground holds a comparison table, `dbs`, of the databases in this course. It simplifies a lot (most of these products have options that move them between columns), but it's a starting point. Run it, then change the WHERE clause to your own requirements.
+
+<Sql title="A comparison table" setup={DBS} sql={`SELECT name, model, multi_row_txn, joins, writes_scale_out
+FROM dbs
+WHERE multi_row_txn = 'yes'
+ORDER BY model, name;`} />
+
+## Challenges
+
+<SqlCh setup={DBS} ask="Requirement: multi-row transactions AND full joins (both 'yes'), running as a server (embedded = 'no'). Return the names in alphabetical order." sol={`SELECT name FROM dbs WHERE multi_row_txn = 'yes' AND joins = 'yes' AND embedded = 'no' ORDER BY name;`} ordered start={`SELECT name FROM dbs WHERE multi_row_txn = 'yes' ORDER BY name;`} />
+
+<SqlCh setup={DBS} ask="How many databases of each model are in the table? Return model and n, most first, ties by model." sol={`SELECT model, COUNT(*) AS n FROM dbs GROUP BY model ORDER BY n DESC, model;`} ordered start={`SELECT model FROM dbs ORDER BY model;`} />
+
+<SqlCh setup={DBS} ask="An app writes millions of events a second from many regions and never joins: find databases whose writes scale out (writes_scale_out = 'yes') and that don't do joins (joins = 'no'). Return name and best_for, by name." sol={`SELECT name, best_for FROM dbs WHERE writes_scale_out = 'yes' AND joins = 'no' ORDER BY name;`} ordered start={`SELECT name, best_for FROM dbs WHERE writes_scale_out = 'yes' ORDER BY name;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What is usually the best default for a new web app with users, orders and payments?", ["Cassandra", "A relational database such as PostgreSQL or MySQL", "Redis", "Elasticsearch"], 1, "Transactions, constraints, joins and reports out of the box; scale far beyond most apps' needs."],
+  ["What does polyglot persistence mean?", ["Storing text in many languages", "Using several databases in one system, each for the job it suits", "Replicating to many regions", "Writing SQL in several dialects"], 1, "One stays the source of truth; the others are fed from it."],
+  ["Which is a common mistake?", ["Keeping a cache in Redis", "Using the search index as the only copy of the data", "Using PostgreSQL for orders", "Writing down why you chose"], 1, "Search engines and caches can lose or lag behind data."],
+  ["Which question should you answer first when choosing?", ["Which database is fastest in benchmarks", "What questions the app asks, and how often", "Which is newest", "Which has the most stars on GitHub"], 1, "Access patterns decide which data model fits."],
+  ["When is adding a second database justified?", ["Always, early", "When a real need (search, caching, analytics) is badly served by the first", "Never", "When the team is bored"], 1, "Each extra database adds security, backup, monitoring and sync work."],
+]} />
+
+## Exercises
+
+### 1. A ride-hailing app
+
+Riders request rides, drivers' locations update every 3 seconds, trips are billed, and the company wants weekly reports. Which databases, for what?
+
+<details>
+<summary>Show the answer</summary>
+
+PostgreSQL (with PostGIS) for riders, drivers, trips and payments. Redis (with its geo commands) for live driver locations and matching, since they change constantly and can be rebuilt. A warehouse fed from PostgreSQL for weekly reports. Possibly a time-series store if location history is kept for analysis.
+
+</details>
+
+### 2. A small school's grades
+
+200 students, 20 teachers, grades and timetables, a team of one part-time developer.
+
+<details>
+<summary>Show the answer</summary>
+
+One relational database, ideally managed (or even SQLite on a small server with good backups). The data is small, relational and needs correctness; simplicity matters most for a team of one.
+
+</details>
+
+### 3. Challenge a decision
+
+A teammate wants MongoDB for a banking ledger "because it scales". What questions do you ask?
+
+<details>
+<summary>Show the answer</summary>
+
+How many transactions per second do we really expect? Do entries need multi-document transactions and strict constraints (balances never negative, every entry balanced)? Who needs ad-hoc reports and audits? What does the team know how to run? A ledger's needs (strong consistency, constraints, auditing, reporting) point to a relational database; MongoDB can do transactions, but you'd be giving up the features that matter most here.
+
+</details>
+
+## Build: pick and justify the databases for three different apps
+
+Choose three apps you know (for example a food-delivery app, a multiplayer game and a news site). For each, write the top ten queries, the expected data size and traffic, the consistency needs, and your database choices with a short decision record. Then ask a classmate to argue for a different choice, and write down what would change your mind.

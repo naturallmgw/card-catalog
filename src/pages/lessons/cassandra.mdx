@@ -1,0 +1,187 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Wide-column: Cassandra"
+track: x
+module: x4
+meta: "about 50 minutes · Apache Cassandra and ScyllaDB · partition keys, clustering columns, CQL, tunable consistency · query-first tables in the SQL playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Cassandra is built for enormous write volumes spread over many machines, with no single point of failure. The price is that you design each table around one query, there are no joins, and the same data is often written to several tables. Learn partition keys and clustering columns, CQL, tunable consistency, and how to design a message timeline for millions of users."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const MSGS = `CREATE TABLE messages_by_conversation (
+  conversation_id TEXT, sent_at TEXT, from_user TEXT, body TEXT,
+  PRIMARY KEY (conversation_id, sent_at)) WITHOUT ROWID;
+INSERT INTO messages_by_conversation VALUES
+ ('c42','2026-12-22 09:58','maya','lunch?'), ('c42','2026-12-22 10:01','rafi','ok!'), ('c42','2026-12-22 10:03','maya','see you'),
+ ('c7','2026-12-21 18:20','ayesha','book club tonight'), ('c7','2026-12-21 18:25','nusrat','bringing Gitanjali'),
+ ('c42','2026-12-22 12:40','rafi','that was good');`;
+
+## The picture
+
+<Fig name="x4-cassandra" wide caption="A table designed for one query. The partition key (conversation_id) decides which nodes hold the rows; the clustering column (sent_at) keeps rows sorted inside the partition. Reading the latest messages of one conversation touches one partition." />
+
+Three ideas carry this lesson:
+
+1. **The partition key picks the node, the clustering columns sort within it.** Together they are the primary key.
+2. **Queries must name the partition key.** Design one table per query; there are no joins and almost no ad-hoc filtering.
+3. **Writes are cheap, so write the data more than once.** Duplicating into a second table is normal, not a smell.
+
+## How Cassandra stores data
+
+A cluster is a ring of equal nodes; there is no primary. Each partition key is hashed to a position on the ring, and the row is stored on that node and the next few (the **replication factor**, usually 3). Writes go to a commit log and an in-memory table, then are flushed to immutable files on disk (an LSM tree, **Internals 5**), which is why writes are so fast.
+
+## CQL
+
+CQL looks like SQL on purpose:
+
+```sql
+CREATE KEYSPACE chat WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 3};
+
+CREATE TABLE chat.messages_by_conversation (
+  conversation_id uuid,
+  sent_at         timeuuid,
+  from_user       text,
+  body            text,
+  PRIMARY KEY ((conversation_id), sent_at)
+) WITH CLUSTERING ORDER BY (sent_at DESC);
+
+SELECT * FROM chat.messages_by_conversation
+WHERE conversation_id = 6f1c…  LIMIT 50;           -- one partition, newest first
+```
+
+In `PRIMARY KEY ((conversation_id), sent_at)` the inner parentheses are the partition key (it can have several columns); everything after is clustering. `timeuuid` is a unique time-ordered id, so two messages in the same millisecond don't collide.
+
+What CQL won't do: joins, subqueries, `GROUP BY` on arbitrary columns, or `WHERE` on a column that isn't part of the key (unless you add `ALLOW FILTERING`, which scans and is almost always a mistake).
+
+## Designing around queries
+
+Start from the list of queries, not the entities:
+
+1. Latest messages in a conversation → `messages_by_conversation`, partition `conversation_id`, cluster `sent_at DESC`.
+2. A user's conversations, most recently active first → `conversations_by_user`, partition `user_id`, cluster `last_message_at DESC`.
+3. Messages a user sent, newest first → `messages_by_user`, partition `user_id`, cluster `sent_at DESC`.
+
+Sending one message writes to all three tables. A **logged batch** makes sure all the writes eventually apply together.
+
+**Partition size:** keep partitions bounded (a guideline is under about 100 MB). A conversation that runs for years can be split with a **bucket** in the key: `PRIMARY KEY ((conversation_id, month), sent_at)`.
+
+## Tunable consistency
+
+Each read and write chooses how many replicas must answer:
+
+| Level | Waits for | Trade-off |
+|---|---|---|
+| `ONE` | one replica | fastest; may read stale data |
+| `QUORUM` | a majority (2 of 3) | consistent when reads and writes both use it |
+| `ALL` | every replica | strongest; fails if any replica is down |
+| `LOCAL_QUORUM` | a majority in this data centre | the usual production choice |
+
+The rule: if reads + writes > replication factor (for example QUORUM + QUORUM = 2 + 2 > 3), every read sees the latest successful write. Cassandra resolves conflicts by timestamp: the last write wins.
+
+<Callout kind="tip" title="When to pick Cassandra">
+Huge, steady write volumes (messages, events, IoT, logs), data spread across regions, and queries you know in advance. If you need joins, ad-hoc reports or multi-row transactions, choose PostgreSQL. ScyllaDB is a Cassandra-compatible rewrite in C++; Amazon Keyspaces and Azure Cosmos DB offer Cassandra-compatible services.
+</Callout>
+
+## Try it
+
+SQLite can't spread data over nodes, but it can show the table design. The playground's `messages_by_conversation` has the composite primary key `(conversation_id, sent_at)`, so its rows are stored in that order. Run the one query this table exists for.
+
+<Sql title="One table, one query" setup={MSGS} sql={`SELECT sent_at, from_user, body
+FROM messages_by_conversation
+WHERE conversation_id = 'c42'
+ORDER BY sent_at DESC
+LIMIT 3;
+
+EXPLAIN QUERY PLAN
+SELECT * FROM messages_by_conversation WHERE conversation_id = 'c42' ORDER BY sent_at DESC;`} />
+
+The plan reads the primary key directly, with no sort step: the same shape as a single-partition read in Cassandra.
+
+## Challenges
+
+<SqlCh setup={MSGS} ask="Design for the query 'messages a user sent, newest first': create messages_by_user with primary key (from_user, sent_at), fill it from messages_by_conversation, then read maya's messages newest first (sent_at, conversation_id, body)." sol={`CREATE TABLE messages_by_user (
+  from_user TEXT, sent_at TEXT, conversation_id TEXT, body TEXT,
+  PRIMARY KEY (from_user, sent_at)) WITHOUT ROWID;
+INSERT INTO messages_by_user SELECT from_user, sent_at, conversation_id, body FROM messages_by_conversation;
+SELECT sent_at, conversation_id, body FROM messages_by_user WHERE from_user = 'maya' ORDER BY sent_at DESC;`} ordered start={`SELECT sent_at, conversation_id, body FROM messages_by_conversation WHERE from_user = 'maya';`} />
+
+<SqlCh setup={MSGS} ask="Rafi sends 'see you all' to conversation c7 at '2026-12-22 13:00'. Write it the Cassandra way: into messages_by_conversation and into a messages_by_user table you create first (same columns as challenge 1), as one transaction. The check reads both tables' rows for that time." sol={`CREATE TABLE messages_by_user (
+  from_user TEXT, sent_at TEXT, conversation_id TEXT, body TEXT,
+  PRIMARY KEY (from_user, sent_at)) WITHOUT ROWID;
+BEGIN;
+INSERT INTO messages_by_conversation VALUES ('c7', '2026-12-22 13:00', 'rafi', 'see you all');
+INSERT INTO messages_by_user VALUES ('rafi', '2026-12-22 13:00', 'c7', 'see you all');
+COMMIT;`} check={`SELECT 'by_conversation' AS tbl, conversation_id, body FROM messages_by_conversation WHERE sent_at = '2026-12-22 13:00'
+UNION ALL SELECT 'by_user', conversation_id, body FROM messages_by_user WHERE sent_at = '2026-12-22 13:00';`} start={`CREATE TABLE messages_by_user (
+  from_user TEXT, sent_at TEXT, conversation_id TEXT, body TEXT,
+  PRIMARY KEY (from_user, sent_at)) WITHOUT ROWID;
+INSERT INTO messages_by_conversation VALUES ('c7', '2026-12-22 13:00', 'rafi', 'see you all');`} />
+
+<SqlCh setup={MSGS} ask="Bucket the partitions by day: create messages_by_conv_day with primary key (conversation_id, day, sent_at), where day is the first 10 characters of sent_at, fill it, and count messages per conversation and day (conversation_id, day, messages) in key order." sol={`CREATE TABLE messages_by_conv_day (
+  conversation_id TEXT, day TEXT, sent_at TEXT, from_user TEXT, body TEXT,
+  PRIMARY KEY (conversation_id, day, sent_at)) WITHOUT ROWID;
+INSERT INTO messages_by_conv_day SELECT conversation_id, substr(sent_at, 1, 10), sent_at, from_user, body FROM messages_by_conversation;
+SELECT conversation_id, day, COUNT(*) AS messages FROM messages_by_conv_day GROUP BY conversation_id, day ORDER BY conversation_id, day;`} ordered start={`SELECT conversation_id, COUNT(*) AS messages FROM messages_by_conversation GROUP BY conversation_id;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["In PRIMARY KEY ((user_id), sent_at), what is user_id?", ["A clustering column", "The partition key: it decides which nodes store the row", "A secondary index", "Optional"], 1, "sent_at is the clustering column, which sorts rows inside the partition."],
+  ["Why does Cassandra reject SELECT * FROM messages WHERE body = 'hi'?", ["Text can't be filtered", "body isn't part of the key, so answering would scan every partition on every node", "SELECT * isn't allowed", "It needs a JOIN"], 1, "ALLOW FILTERING would force the scan; design a table for the query instead."],
+  ["How do you serve a second query that needs the same data organised differently?", ["A JOIN", "Write the data into a second table keyed for that query", "A view over the first table", "ALLOW FILTERING"], 1, "Denormalising on write is the normal Cassandra pattern."],
+  ["With replication factor 3, which levels guarantee a read sees the latest successful write?", ["ONE and ONE", "QUORUM writes and QUORUM reads", "ONE writes and QUORUM reads", "ANY"], 1, "2 + 2 > 3, so the read and write sets always overlap."],
+  ["Why add a bucket such as month to a partition key?", ["To sort rows", "To keep partitions from growing without limit", "To enable joins", "For security"], 1, "A conversation that lasts years would otherwise become one giant partition."],
+]} />
+
+## Exercises
+
+### 1. Design the tables
+
+A food-delivery app needs: orders of one restaurant today, newest first; and one customer's order history, newest first. Write the two CQL tables.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+CREATE TABLE orders_by_restaurant_day (
+  restaurant_id uuid, day date, ordered_at timeuuid, customer_id uuid, total decimal,
+  PRIMARY KEY ((restaurant_id, day), ordered_at)) WITH CLUSTERING ORDER BY (ordered_at DESC);
+
+CREATE TABLE orders_by_customer (
+  customer_id uuid, ordered_at timeuuid, restaurant_id uuid, total decimal,
+  PRIMARY KEY ((customer_id), ordered_at)) WITH CLUSTERING ORDER BY (ordered_at DESC);
+```
+
+Each new order is written to both.
+
+</details>
+
+### 2. Consistency arithmetic
+
+Replication factor 3; writes at ONE, reads at ONE. Can a read miss the latest write? What about writes at ALL and reads at ONE?
+
+<details>
+<summary>Show the answer</summary>
+
+ONE + ONE = 2, not more than 3: a read can hit a replica that hasn't got the write yet. ALL + ONE = 4 > 3: every read sees it, but a write fails whenever any replica is down.
+
+</details>
+
+### 3. Is Cassandra right?
+
+A small online shop wants product search with filters, order reports by week, and refunds that update two tables together. Cassandra?
+
+<details>
+<summary>Show the answer</summary>
+
+No. Ad-hoc filters, reports and multi-table transactions all fight Cassandra's design, and the data is small. PostgreSQL does all three easily.
+
+</details>
+
+## Build: a message timeline designed for millions of users
+
+Run Cassandra or ScyllaDB in Docker (`docker run -p 9042:9042 cassandra:5`) and connect with `cqlsh`. Create the three chat tables from this lesson with day buckets, write a small script that sends 100,000 messages across 1,000 conversations (each message written to every table in a logged batch), and time the query for the latest 50 messages of one conversation.

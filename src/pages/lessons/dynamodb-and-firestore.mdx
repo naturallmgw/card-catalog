@@ -1,0 +1,164 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Cloud key-value: DynamoDB and Firestore"
+track: x
+module: x8
+meta: "about 55 minutes · Amazon DynamoDB and Google Firestore · partition and sort keys, single-table design, access patterns first, security rules, cost · single-table design in the SQL playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "DynamoDB and Firestore are fully managed: no servers to run, they scale almost without limit, and you pay per request and per gigabyte. In exchange you give up joins and ad-hoc queries and design every key around how the app reads. Learn partition and sort keys, single-table design, secondary indexes, Firestore's documents and security rules, and how costs grow with use."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const DDB = `CREATE TABLE library (pk TEXT NOT NULL, sk TEXT NOT NULL, gsi1pk TEXT, gsi1sk TEXT, data TEXT, PRIMARY KEY (pk, sk)) WITHOUT ROWID;
+CREATE INDEX gsi1 ON library (gsi1pk, gsi1sk);
+INSERT INTO library SELECT 'MEMBER#' || id, 'PROFILE', NULL, NULL, json_object('name', name, 'city', city, 'joined', joined) FROM members;
+INSERT INTO library SELECT 'BOOK#' || id, 'META', NULL, NULL, json_object('title', title, 'genre', genre, 'copies', copies) FROM books;
+INSERT INTO library SELECT 'MEMBER#' || l.member_id, 'LOAN#' || l.loaned || '#' || l.id, 'BOOK#' || l.book_id, l.loaned,
+  json_object('loan', l.id, 'title', b.title, 'returned', l.returned) FROM loans l JOIN books b ON b.id = l.book_id;`;
+
+## The picture
+
+<Fig name="x8-dynamo" wide caption="One table holds several kinds of item. Items that are read together share a partition key (MEMBER#3), and the sort key orders them, so one Query returns a member's profile and loans together, sorted by date." />
+
+Three ideas carry this lesson:
+
+1. **Every read is by key.** A Query names one partition key and optionally a range of sort keys; anything else is a full Scan.
+2. **Write down the access patterns first,** then choose keys so each pattern is one Query. Change the patterns and you may need new keys or indexes.
+3. **You pay for what you read and write.** Good key design is also cost design.
+
+## DynamoDB keys
+
+Every item has a **partition key** (which storage partition holds it) and usually a **sort key** (its order inside the partition). Together they're the primary key.
+
+```js
+// AWS SDK v3, DynamoDB Document client
+await ddb.send(new PutCommand({ TableName: "library",
+  Item: { pk: "MEMBER#3", sk: "LOAN#2026-11-10#11", title: "The Left Hand of Darkness", returned: null } }));
+
+await ddb.send(new QueryCommand({ TableName: "library",
+  KeyConditionExpression: "pk = :m AND begins_with(sk, :p)",
+  ExpressionAttributeValues: { ":m": "MEMBER#3", ":p": "LOAN#" } }));
+```
+
+Key conditions allow `=`, `<`, `>`, `BETWEEN` and `begins_with` on the sort key. `FilterExpression` can trim results further, but you still pay for every item read before filtering.
+
+## Single-table design
+
+Instead of one table per entity, related items share a table and a partition, with key prefixes saying what each item is:
+
+| pk | sk | what it is |
+|---|---|---|
+| `MEMBER#3` | `PROFILE` | the member |
+| `MEMBER#3` | `LOAN#2026-10-05#6` | one of their loans |
+| `BOOK#7` | `META` | a book |
+
+"Member page with loans" is one Query on `pk = MEMBER#3`. Putting the date in the sort key makes "loans this month" a `begins_with(sk, 'LOAN#2026-11')`. This is the joins-free world of **Beyond 4**, with the same rule: design for the reads.
+
+## Secondary indexes
+
+A **global secondary index** (GSI) re-keys the same items by other attributes. To list a book's loans across all members, give each loan `gsi1pk = BOOK#3` and `gsi1sk = 2026-10-05`, and query the index. GSIs are updated asynchronously (eventually consistent) and cost extra writes. A **local secondary index** keeps the partition key and offers another sort key.
+
+## Capacity and cost
+
+**On-demand** mode bills per request (read request units and write request units); **provisioned** mode buys a steady rate, cheaper for predictable load. A strongly consistent read costs twice an eventually consistent one. Big items, Scans, and GSIs on every attribute all multiply the bill. **Hot partitions** (one key taking most traffic) are throttled, so spread writes over many partition keys.
+
+DynamoDB also has transactions (`TransactWriteItems`, up to 100 items), TTL for expiring items, and Streams for reacting to changes.
+
+## Firestore
+
+Google's Firestore (part of Firebase) stores **documents** in **collections**, with subcollections under documents:
+
+```js
+// web SDK v10+
+await setDoc(doc(db, "members", "3"), { name: "Nusrat Jahan", city: "Dhaka" });
+await addDoc(collection(db, "members", "3", "loans"), { title: "Gitanjali", loaned: new Date("2026-09-10") });
+
+const q = query(collection(db, "members", "3", "loans"), where("returned", "==", null), orderBy("loaned", "desc"));
+onSnapshot(q, (snap) => render(snap.docs));          // live updates in the browser
+```
+
+Every query must be served by an index (single-field ones are automatic; composite ones you create). Apps on phones and browsers talk to Firestore directly, so **security rules** decide who can read and write what:
+
+```
+match /members/{memberId}/loans/{loanId} {
+  allow read: if request.auth != null && request.auth.uid == memberId;
+  allow write: if false;            // only the server creates loans
+}
+```
+
+Firestore bills per document read, written and deleted, so a listener on a large collection, or a page that reads 500 documents to show 10, gets expensive.
+
+<Callout kind="warn" title="Know before you choose">
+These databases are excellent for known, high-volume access patterns and apps without a backend team. They're painful for reports, ad-hoc questions and changing requirements. Many teams copy the data to a warehouse (<strong>Design 10</strong>) for analytics.
+</Callout>
+
+## Try it
+
+The playground imitates a single DynamoDB table in SQLite: `pk` and `sk` form the primary key, `data` holds the attributes as JSON, and `gsi1pk`/`gsi1sk` with an index play the role of a GSI. Run Nusrat's member page as one "Query".
+
+<Sql title="One query, one partition" setup={DDB} sql={`SELECT sk, data ->> 'title' AS title, data ->> 'name' AS name, data ->> 'returned' AS returned
+FROM library
+WHERE pk = 'MEMBER#3'
+ORDER BY sk;`} />
+
+## Challenges
+
+<SqlCh setup={DDB} ask="Member 1's loans only (not the profile), oldest first: the key condition pk = 'MEMBER#1' and sk beginning with 'LOAN#'. Return sk and the title." sol={`SELECT sk, data ->> 'title' AS title FROM library
+WHERE pk = 'MEMBER#1' AND sk LIKE 'LOAN#%' ORDER BY sk;`} ordered start={`SELECT sk, data ->> 'title' AS title FROM library WHERE pk = 'MEMBER#1' ORDER BY sk;`} />
+
+<SqlCh setup={DDB} ask="Use the GSI: every loan of book 3 across all members, by date. Return pk (the member) and gsi1sk (the date)." sol={`SELECT pk, gsi1sk FROM library WHERE gsi1pk = 'BOOK#3' ORDER BY gsi1sk;`} ordered start={`SELECT pk, sk FROM library WHERE sk LIKE 'LOAN#%' ORDER BY sk;`} />
+
+<SqlCh setup={DDB} ask="Add a new loan the single-table way: member 6 borrows book 7 (A Wizard of Earthsea) on 2026-12-22 as loan 16. Insert one item with the right pk, sk, gsi1pk, gsi1sk and data. The check runs member 6's page query." sol={`INSERT INTO library VALUES ('MEMBER#6', 'LOAN#2026-12-22#16', 'BOOK#7', '2026-12-22',
+  json_object('loan', 16, 'title', 'A Wizard of Earthsea', 'returned', NULL));`} check={`SELECT sk, gsi1pk, data ->> 'title' FROM library WHERE pk = 'MEMBER#6' ORDER BY sk;`} start={`INSERT INTO library VALUES ('LOAN#16', 'MEMBER#6', NULL, NULL, json_object('title', 'A Wizard of Earthsea'));`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What must every DynamoDB Query specify?", ["A filter expression", "Exactly one partition key value", "A GSI", "A sort key"], 1, "Optionally a condition on the sort key; anything else needs a Scan."],
+  ["Why put the loan date at the start of the sort key?", ["Sort keys must be dates", "So loans are stored in date order and date ranges become key conditions", "For security", "To save space"], 1, "begins_with or BETWEEN on the sort key then selects a month or a range."],
+  ["What is a global secondary index for?", ["Backups", "Querying the same items by different keys", "Transactions", "Encryption"], 1, "Like loans by book instead of loans by member."],
+  ["A FilterExpression removes 95% of the items a Query reads. What do you pay for?", ["Only the 5% returned", "Every item read, before the filter", "Nothing", "Double"], 1, "Filters save bandwidth, not read capacity. Better keys save money."],
+  ["Why do Firestore apps need security rules?", ["For speed", "Browsers and phones connect to the database directly, so the rules decide what each user may read and write", "To define indexes", "They don't"], 1, "Without rules any client could read or change any document."],
+]} />
+
+## Exercises
+
+### 1. List the access patterns
+
+For a library app on DynamoDB, list five access patterns and the key condition that serves each.
+
+<details>
+<summary>Show the answer</summary>
+
+1. Member page: `pk = MEMBER#id`. 2. A member's loans in a month: `pk = MEMBER#id AND begins_with(sk, LOAN#2026-11)`. 3. Book page: `pk = BOOK#id AND sk = META`. 4. A book's loan history: GSI1 `gsi1pk = BOOK#id`. 5. Loans still out: a sparse GSI2 with `gsi2pk = OUT` set only while a loan is unreturned, removed on return.
+
+</details>
+
+### 2. Spot the hot partition
+
+Every new order is written with `pk = ORDERS#2026-12-22`. What goes wrong at scale, and how do you fix it?
+
+<details>
+<summary>Show the answer</summary>
+
+All of today's writes hit one partition, which gets throttled. Add a shard suffix (`ORDERS#2026-12-22#7`, a random number 0 to 9) and query the ten partitions in parallel when you need the whole day, or key orders by customer instead.
+
+</details>
+
+### 3. Firestore cost
+
+A dashboard listens to the whole `loans` collection (200,000 documents) and shows a count. What does it cost, and what's better?
+
+<details>
+<summary>Show the answer</summary>
+
+Each client reads all 200,000 documents on open, and again as they change. Use an aggregation query (`getCountFromServer`), or keep a counter document updated by a Cloud Function or transaction, and listen only to that one document.
+
+</details>
+
+## Build: the library redesigned for DynamoDB
+
+Run DynamoDB Local in Docker (`docker run -p 8000:8000 amazon/dynamodb-local`). Write the access patterns for the library, design one table with a GSI to serve them all, load the library's data with a script, and implement each pattern as a single Query. Note which question from the SQL drawer would need a Scan here, and how you would answer it instead.

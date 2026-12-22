@@ -446,3 +446,6 @@ footer.site p { margin: .3em 0; font-size: 15px; }
 .prose ol > li, .prose ul > li { margin: .25em 0; }
 .lfoot { flex-wrap: wrap; }
 .pg-out .msg.note-fresh { font-size: 12.5px; color: var(--mute); border-bottom: 1px dashed var(--line); padding-bottom: 10px; }
+.rd-out .rl, .res .rl { margin: 0 0 8px; white-space: pre-wrap; }
+.rd-out .rp, .res .rp { color: var(--mute); }
+.rd-out .ro, .res .ro { color: var(--ink); }

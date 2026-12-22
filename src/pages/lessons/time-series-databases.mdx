@@ -1,0 +1,163 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Time-series databases"
+track: x
+module: x6
+meta: "about 50 minutes · TimescaleDB, InfluxDB and friends · time buckets, retention, downsampling, continuous aggregates · 200,000-reading SQL playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Sensor readings, server metrics, prices and app events share a shape: a timestamp, a few tags and a value, arriving all the time and almost never changed. Time-series databases are built for that shape. Learn how they partition by time, roll raw data up into hourly and daily summaries, drop old data automatically, and how TimescaleDB does it inside PostgreSQL."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="x6-timeseries" wide caption="Raw readings arrive constantly and are kept for a short time. Downsampling rolls them up into hourly or daily summaries (average, minimum, maximum), which are small enough to keep for years." />
+
+Three ideas carry this lesson:
+
+1. **Time is the main key.** Data is partitioned into time chunks, written in time order and queried by time range.
+2. **Summarise, then forget.** Keep raw data briefly, keep rollups for a long time, and let retention policies delete the rest.
+3. **Most time-series questions are aggregates over buckets**: average per hour, maximum per day, rate per minute.
+
+## The shape of the data
+
+A measurement has a **timestamp**, **tags** that identify the source (sensor 42, room "reading room", city "Dhaka") and **fields** with values (temperature 23.4, humidity 61). Writes are append-only and arrive in roughly time order; updates and deletes of single points are rare; queries read ranges and aggregate.
+
+## TimescaleDB: time series in PostgreSQL
+
+TimescaleDB is a PostgreSQL extension, so you keep SQL, joins and your tools:
+
+```sql
+CREATE EXTENSION timescaledb;
+CREATE TABLE readings (time timestamptz NOT NULL, sensor int, value double precision);
+SELECT create_hypertable('readings', by_range('time', INTERVAL '1 day'));   -- partitions by time automatically
+
+SELECT time_bucket('1 hour', time) AS hour, sensor, avg(value), max(value)
+FROM readings
+WHERE time > now() - INTERVAL '24 hours'
+GROUP BY hour, sensor ORDER BY hour;
+```
+
+A **hypertable** looks like one table but is split into chunks by time (like **Design 9**, managed for you). Old chunks can be compressed into a column format, often by 90% or more.
+
+```sql
+-- a continuous aggregate: a materialised view kept up to date incrementally
+CREATE MATERIALIZED VIEW readings_hourly WITH (timescaledb.continuous) AS
+SELECT time_bucket('1 hour', time) AS hour, sensor, avg(value) AS avg, min(value) AS min, max(value) AS max
+FROM readings GROUP BY hour, sensor;
+
+SELECT add_continuous_aggregate_policy('readings_hourly', start_offset => INTERVAL '3 hours',
+  end_offset => INTERVAL '1 hour', schedule_interval => INTERVAL '1 hour');
+SELECT add_retention_policy('readings', INTERVAL '7 days');      -- raw data kept a week
+SELECT add_compression_policy('readings', INTERVAL '1 day');
+```
+
+## InfluxDB and others
+
+**InfluxDB** is a dedicated time-series database with its own line protocol for writes (`readings,sensor=42 value=23.4 1766400000000000000`) and SQL or InfluxQL for queries. **Prometheus** stores server metrics and is queried with PromQL; **QuestDB** and **ClickHouse** handle very fast ingestion and analytics; MongoDB has **time-series collections** that bucket documents for you (**MongoDB 5**'s bucket pattern, built in).
+
+## Patterns that matter
+
+- **Time buckets:** group by `time_bucket` (TimescaleDB), `date_trunc` (PostgreSQL), or a truncated timestamp string in SQLite.
+- **Gaps:** buckets with no data don't appear; fill them with a series of buckets and a LEFT JOIN, or `time_bucket_gapfill`.
+- **Last value per sensor:** `DISTINCT ON (sensor) … ORDER BY sensor, time DESC` in PostgreSQL, or a window function.
+- **Rates:** counters only go up, so take the difference between consecutive readings with `LAG()` (**SQL 14**).
+- **Cardinality:** each unique combination of tags is a series. Putting a user id or request id in a tag can create millions of series and slow everything; keep such values in fields.
+
+<Callout kind="tip" title="Do you need a separate database?">
+For a few thousand readings a minute, plain PostgreSQL with a <code>(sensor, time)</code> index and monthly partitions works well. Reach for TimescaleDB when you want automatic partitioning, compression and continuous aggregates without building them yourself, and for a dedicated engine at very high ingest rates.
+</Callout>
+
+## Try it
+
+The playground adds `readings`: 200,000 values from 5,000 sensors across 2026, one date per reading. Run it to downsample sensors 0 to 99 by month.
+
+<Sql title="Downsample by month" extra="big" sql={`SELECT substr(taken, 1, 7) AS month,
+       COUNT(*) AS readings, ROUND(AVG(value), 2) AS avg, MIN(value) AS min, MAX(value) AS max
+FROM readings
+WHERE sensor < 100
+GROUP BY month
+ORDER BY month;`} />
+
+## Challenges
+
+<SqlCh extra="big" ask="Build a rollup table readings_monthly (month, sensor, n, avg_value) for all sensors from readings, the way a continuous aggregate would, then read sensor 42's rows from it in month order (month, n, avg_value rounded to 2)." sol={`CREATE TABLE readings_monthly AS
+SELECT substr(taken, 1, 7) AS month, sensor, COUNT(*) AS n, AVG(value) AS avg_value
+FROM readings GROUP BY month, sensor;
+SELECT month, n, ROUND(avg_value, 2) FROM readings_monthly WHERE sensor = 42 ORDER BY month;`} ordered start={`SELECT substr(taken, 1, 7) AS month, COUNT(*) AS n FROM readings WHERE sensor = 42 GROUP BY month;`} />
+
+<SqlCh extra="big" ask="Apply a retention policy: delete raw readings taken before 2026-07-01. The check counts the readings left." sol={`DELETE FROM readings WHERE taken < '2026-07-01';`} check={`SELECT COUNT(*) AS kept FROM readings;`} start={`DELETE FROM readings WHERE taken < '2026-01-02';`} />
+
+<SqlCh extra="big" ask="The latest reading per sensor, for sensors 0 to 4: use ROW_NUMBER() over each sensor's readings newest first (ties broken by id, highest first) and keep row 1. Return sensor, taken and value." sol={`SELECT sensor, taken, value FROM (
+  SELECT sensor, taken, value, ROW_NUMBER() OVER (PARTITION BY sensor ORDER BY taken DESC, id DESC) AS rn
+  FROM readings WHERE sensor < 5)
+WHERE rn = 1 ORDER BY sensor;`} ordered start={`SELECT sensor, MAX(taken) AS taken FROM readings WHERE sensor < 5 GROUP BY sensor ORDER BY sensor;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What is downsampling?", ["Deleting random rows", "Rolling raw points up into coarser summaries, such as hourly averages", "Compressing text", "Sampling one sensor"], 1, "Summaries are small enough to keep for years after the raw data is gone."],
+  ["What is a TimescaleDB hypertable?", ["A separate database", "A table that is automatically partitioned into time chunks", "An index type", "A view"], 1, "It looks like one table to your queries."],
+  ["Why is putting a request id in an InfluxDB tag a bad idea?", ["Tags can't hold text", "Every unique tag combination is a new series, so cardinality explodes", "Tags are slower to write", "It's not allowed"], 1, "Keep unique-per-point values in fields, not tags."],
+  ["What does a retention policy do?", ["Backs data up", "Deletes data older than a set age automatically", "Keeps data forever", "Compresses data"], 1, "Dropping whole time chunks makes it cheap."],
+  ["A counter of requests only ever goes up. How do you get requests per minute?", ["SUM the counter", "Take the difference between consecutive readings, for example with LAG()", "AVG the counter", "COUNT the rows"], 1, "Rate functions do this for you in Prometheus and Timescale toolkits."],
+]} />
+
+## Exercises
+
+### 1. Hourly averages in PostgreSQL
+
+Without TimescaleDB, write hourly averages per sensor for the last day.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT date_trunc('hour', time) AS hour, sensor, avg(value)
+FROM readings
+WHERE time > now() - INTERVAL '1 day'
+GROUP BY hour, sensor
+ORDER BY hour, sensor;
+```
+
+An index on `(sensor, time)` or on `time` keeps the range scan fast.
+
+</details>
+
+### 2. Fill the gaps
+
+Some hours have no readings, so they're missing from the chart. How do you show them as empty?
+
+<details>
+<summary>Show the answer</summary>
+
+Generate every hour and LEFT JOIN the data to it:
+
+```sql
+SELECT h.hour, avg(r.value)
+FROM generate_series(now() - INTERVAL '1 day', now(), INTERVAL '1 hour') AS h(hour)
+LEFT JOIN readings r ON r.time >= h.hour AND r.time < h.hour + INTERVAL '1 hour'
+GROUP BY h.hour ORDER BY h.hour;
+```
+
+TimescaleDB's `time_bucket_gapfill` does the same, and can carry the last value forward with `locf()`.
+
+</details>
+
+### 3. Retention plan
+
+A building has 2,000 sensors reporting every 10 seconds. Propose what to keep, for how long, at what resolution.
+
+<details>
+<summary>Show the answer</summary>
+
+Raw every 10 s for 7 days (about 120 million rows: fine compressed); 1-minute rollups for 90 days; hourly rollups (avg, min, max) for 5 years. Alerts read the raw data, dashboards the rollups. Continuous aggregates plus retention policies implement this without cron jobs.
+
+</details>
+
+## Build: sensor readings stored and summarised by hour and day
+
+Run TimescaleDB in Docker (`docker run -p 5432:5432 -e POSTGRES_PASSWORD=change-me timescale/timescaledb:latest-pg17`). Create a `readings` hypertable, write a script that inserts a reading every second from 50 fake sensors, and add hourly and daily continuous aggregates, a 7-day retention policy on the raw data and compression after a day. Chart the hourly averages for one sensor with any tool you like.

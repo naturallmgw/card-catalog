@@ -1,0 +1,180 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Search engines"
+track: x
+module: x5
+meta: "about 55 minutes · Elasticsearch and OpenSearch · inverted indexes, analysers, BM25 relevance, fuzzy matching, keeping search in sync · BM25 computed in the SQL playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "A search engine answers 'which documents best match these words', fast, with typos forgiven and the best match first. Learn how Elasticsearch and OpenSearch store an inverted index, what analysers do to text, how BM25 decides relevance (and compute it yourself in SQL), how fuzzy matching tolerates typos, and how to keep the search index in step with your main database."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const BM = `CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, len INTEGER);
+INSERT INTO docs VALUES (1,'A Wizard of Earthsea',12),(2,'Wizard tales, collected',40),(3,'The wizard and the dragon',8),
+ (4,'Dragons of the north',20),(5,'Kitchen magic',15),(6,'Magic for wizards',10);
+CREATE TABLE postings (term TEXT, doc INTEGER REFERENCES docs(id), tf INTEGER, PRIMARY KEY (term, doc));
+INSERT INTO postings VALUES ('wizard',1,3),('wizard',2,6),('wizard',3,1),('wizard',6,1),('dragon',3,2),('dragon',4,4),
+ ('magic',1,2),('magic',5,3),('magic',6,2);
+CREATE VIEW stats AS SELECT COUNT(*) AS n, AVG(len) AS avglen FROM docs;
+CREATE VIEW idf AS SELECT term, COUNT(*) AS df,
+  ln(((SELECT n FROM stats) - COUNT(*) + 0.5) / (COUNT(*) + 0.5) + 1) AS idf FROM postings GROUP BY term;`;
+
+## The picture
+
+<Fig name="x5-search" wide caption="The main database stays the source of truth. Changes flow through a sync process into the search index, which keeps an inverted index (each term with the documents that contain it) and ranks matches with BM25." />
+
+Three ideas carry this lesson:
+
+1. **Search engines are built on an inverted index** of analysed terms, like the full-text search in **Design 5**, but with far more control over ranking, typos and facets.
+2. **Relevance is a score.** BM25 rewards rare words and repeated matches, with diminishing returns, and allows for document length.
+3. **The search index is a copy.** Your database stays the source of truth, and you need a reliable way to keep the copy in sync.
+
+## Elasticsearch and OpenSearch
+
+Elasticsearch (built on Apache Lucene) is the best-known search engine; OpenSearch is its open-source fork, run by AWS and the community. Both store JSON documents in an **index**, split into **shards** spread over a cluster, and answer queries over HTTP:
+
+```http
+PUT /books/_doc/7
+{ "title": "A Wizard of Earthsea", "summary": "A young wizard learns magic …", "genre": "Fantasy", "year": 1968 }
+
+GET /books/_search
+{ "query": { "multi_match": { "query": "young wizzard", "fields": ["title^2", "summary"], "fuzziness": "AUTO" } },
+  "aggs":  { "by_genre": { "terms": { "field": "genre" } } } }
+```
+
+`title^2` counts a title match double; `fuzziness: AUTO` lets "wizzard" match "wizard"; `aggs` returns facet counts for the filter sidebar. Meilisearch and Typesense are simpler engines aimed at app search boxes.
+
+## Analysers
+
+Before indexing, text goes through an **analyser**:
+
+1. **Character filters:** strip HTML, map characters.
+2. **Tokeniser:** split into words (`standard`), or into n-grams for partial matching.
+3. **Token filters:** lower-case, remove stop words, stem (`wizards` → `wizard`), add synonyms (`sci-fi` → `science fiction`), fold accents (`García` → `garcia`).
+
+The same analyser runs on the query, so the words meet in the middle. Mappings decide which fields are `text` (analysed, for search) and which are `keyword` (exact, for filters, sorting and facets).
+
+## BM25: how relevance is scored
+
+For each query term, BM25 multiplies two parts:
+
+- **idf**, how rare the term is across all documents: `ln((N − df + 0.5) / (df + 0.5) + 1)`. A word in every document is worth almost nothing.
+- **tf with saturation and length normalisation:** `tf × (k1 + 1) / (tf + k1 × (1 − b + b × len / avglen))`. More occurrences help, but less each time (`k1` ≈ 1.2), and a long document is penalised for matching just because it's long (`b` ≈ 0.75).
+
+A document's score is the sum over the query's terms. You'll compute exactly this in the playground.
+
+## Typos, prefixes and phrases
+
+- **Fuzzy queries** accept terms within an edit distance (one or two inserted, deleted, swapped or changed letters).
+- **Edge n-grams** index `wiz`, `wiza`, `wizar` … for search-as-you-type autocomplete.
+- **Phrase queries** (`"young wizard"`) use term positions stored in the index.
+- **Synonyms** and **stemming** widen recall; boosts and function scores (newer books, more loans) shape ranking.
+
+## Keeping search in sync
+
+The database is the source of truth. Common ways to copy changes into the index:
+
+| Approach | How | Watch out for |
+|---|---|---|
+| Dual write | the app writes to the database and to the index | a crash between the two leaves them different |
+| Outbox | the app writes the change and an `outbox` row in one transaction; a worker sends outbox rows to the index | slight delay; very reliable |
+| Change data capture (CDC) | a tool such as Debezium reads the database's log (binlog, WAL) and streams changes | more moving parts; catches every change |
+| Periodic reindex | rebuild the index from the database every night | stale between runs; good as a safety net |
+
+Whatever you choose, make updates idempotent (index by the database id) and be able to rebuild the whole index from scratch.
+
+<Callout kind="warn" title="Not a primary database">
+Search engines are optimised for reading and ranking. Writes become searchable after a refresh (about a second by default), and they lack transactions and constraints. Keep orders, payments and anything you can't afford to lose in a real database.
+</Callout>
+
+## Try it
+
+The playground holds a tiny inverted index: `postings(term, doc, tf)` says how often each term appears in each document, `docs` has each document's length, and the views `stats` and `idf` give N, the average length and each term's idf. Run it to score the query "wizard".
+
+<Sql title="BM25 by hand" setup={BM} sql={`SELECT * FROM idf;
+
+SELECT d.title, p.tf, d.len,
+  ROUND(i.idf * p.tf * 2.2 / (p.tf + 1.2 * (0.25 + 0.75 * d.len / (SELECT avglen FROM stats))), 3) AS score
+FROM postings p JOIN idf i USING (term) JOIN docs d ON d.id = p.doc
+WHERE p.term = 'wizard'
+ORDER BY score DESC;`} />
+
+"Wizard tales, collected" uses the word six times but is long, so A Wizard of Earthsea, with three uses in a short text, ranks first. That's length normalisation at work. (2.2 is k1 + 1, and 0.25 is 1 − b.)
+
+## Challenges
+
+<SqlCh setup={BM} ask="Score the two-word query 'wizard magic': sum the BM25 parts of both terms per document. Return title and score (rounded to 3 places), best first." sol={`SELECT d.title,
+  ROUND(SUM(i.idf * p.tf * 2.2 / (p.tf + 1.2 * (0.25 + 0.75 * d.len / (SELECT avglen FROM stats)))), 3) AS score
+FROM postings p JOIN idf i USING (term) JOIN docs d ON d.id = p.doc
+WHERE p.term IN ('wizard', 'magic')
+GROUP BY d.id ORDER BY score DESC;`} ordered start={`SELECT d.title, SUM(p.tf) AS score
+FROM postings p JOIN docs d ON d.id = p.doc
+WHERE p.term IN ('wizard', 'magic')
+GROUP BY d.id ORDER BY score DESC;`} />
+
+<SqlCh setup={BM} ask="A boolean AND query: titles of documents that contain both 'wizard' and 'dragon', using the postings table." sol={`SELECT d.title FROM postings p JOIN docs d ON d.id = p.doc
+WHERE p.term IN ('wizard', 'dragon')
+GROUP BY d.id HAVING COUNT(DISTINCT p.term) = 2;`} start={`SELECT d.title FROM postings p JOIN docs d ON d.id = p.doc WHERE p.term IN ('wizard', 'dragon');`} />
+
+<SqlCh setup={BM} ask="Without length normalisation (b = 0), BM25's tf part is tf × 2.2 / (tf + 1.2). Score 'wizard' that way and see the long document win: title and score rounded to 3, best first." sol={`SELECT d.title, ROUND(i.idf * p.tf * 2.2 / (p.tf + 1.2), 3) AS score
+FROM postings p JOIN idf i USING (term) JOIN docs d ON d.id = p.doc
+WHERE p.term = 'wizard' ORDER BY score DESC;`} ordered start={`SELECT d.title, p.tf AS score FROM postings p JOIN docs d ON d.id = p.doc WHERE p.term = 'wizard' ORDER BY score DESC;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What does idf reward?", ["Long documents", "Terms that appear in few documents", "Terms in the title", "Recent documents"], 1, "A word found everywhere tells you little about which document is relevant."],
+  ["Why does BM25 include document length?", ["To favour long documents", "So a long document doesn't win just by containing more words", "To speed up search", "It doesn't"], 1, "b controls how much length counts; b = 0 switches it off."],
+  ["What is an analyser?", ["A query planner", "The pipeline that turns text into index terms: tokenise, lower-case, stem, and so on", "A monitoring tool", "A shard"], 1, "The same analysis runs on queries so they match the indexed terms."],
+  ["Why is the outbox pattern safer than dual writes?", ["It's faster", "The change and the outbox row commit in one database transaction, so nothing is lost if the app crashes", "It skips the database", "It needs no worker"], 1, "A worker then delivers outbox rows to the search index, retrying until they're acknowledged."],
+  ["Which field type suits a genre filter with facet counts in Elasticsearch?", ["text", "keyword", "nested", "geo_point"], 1, "keyword fields are stored exactly, for filters, sorting and aggregations."],
+]} />
+
+## Exercises
+
+### 1. Write the mapping
+
+Write an Elasticsearch mapping for books with a searchable title and summary (English analyser), an exact genre for facets, and a year.
+
+<details>
+<summary>Show the answer</summary>
+
+```json
+PUT /books
+{ "mappings": { "properties": {
+    "title":   { "type": "text", "analyzer": "english" },
+    "summary": { "type": "text", "analyzer": "english" },
+    "genre":   { "type": "keyword" },
+    "year":    { "type": "integer" } } } }
+```
+
+</details>
+
+### 2. Why no results?
+
+Searching for "García" finds nothing, though an author named García Márquez is indexed. Users typed "Garcia". What's missing?
+
+<details>
+<summary>Show the answer</summary>
+
+An ASCII-folding token filter (`asciifolding` or ICU folding) on both index and query analysis, so "García" and "Garcia" both become "garcia". Reindex after changing the analyser.
+
+</details>
+
+### 3. Pick a sync method
+
+A shop updates prices often and must never show a stale price in search for more than a few seconds. Which sync approach?
+
+<details>
+<summary>Show the answer</summary>
+
+Outbox or CDC, both near real time and reliable. Dual writes risk missed updates on crashes; a nightly reindex is far too slow. Show the authoritative price from the database on the product page anyway.
+
+</details>
+
+## Build: a fuzzy book search that tolerates typos
+
+Run OpenSearch or Elasticsearch in Docker, index the library's books with title and summary, and build a search endpoint that uses `multi_match` with `fuzziness: AUTO`, boosts the title, and returns genre facets. Add an outbox table to your SQL library and a small worker that moves each change to the index. Test with "wizzard", "earthsea", "garcia" and "dream -science".

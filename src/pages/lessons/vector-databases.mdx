@@ -1,0 +1,176 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Vector databases"
+track: x
+module: x7
+meta: "about 50 minutes · embeddings, cosine and L2 distance, nearest-neighbour search, HNSW, pgvector and dedicated stores, AI search · similarity in the SQL playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "An embedding model turns text, images or audio into a list of numbers, placed so that similar meanings land close together. A vector database finds the nearest points to a query quickly, which powers 'find books like this', semantic search and the retrieval step of AI assistants. Learn the maths with three-number vectors in SQL, then how pgvector and HNSW indexes do it at scale."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const VEC = `CREATE TABLE book_vec (book_id INTEGER PRIMARY KEY REFERENCES books(id), x REAL, y REAL, z REAL);
+INSERT INTO book_vec VALUES (1,0.1,0.5,0.8),(3,0.4,0.4,0.8),(4,0.1,0.9,0.4),(5,0.1,0.3,0.95),(7,0.95,0.1,0.3),
+ (8,0.9,0.2,0.4),(9,0.85,0.1,0.5),(12,0.1,0.85,0.5),(15,0.05,0.95,0.3),(16,0.8,0.2,0.5);`;
+
+## The picture
+
+<Fig name="x7-vectors" wide caption="Each book becomes a point. Books about similar things sit close together, so 'books like this' means 'the nearest points'. Real embeddings have hundreds or thousands of dimensions, and an HNSW index finds near points without measuring them all." />
+
+Three ideas carry this lesson:
+
+1. **An embedding is a vector of numbers** produced by a model, where distance stands for difference in meaning.
+2. **Similarity search is nearest-neighbour search:** smallest distance, or largest cosine similarity, to the query vector.
+3. **Indexes make it approximate and fast.** HNSW and IVF trade a little accuracy (recall) for a lot of speed.
+
+## Embeddings
+
+You send text to an embedding model (OpenAI, Cohere, Voyage, or an open model such as those in sentence-transformers) and get back a fixed-length vector, often 384 to 3,072 numbers:
+
+```python
+vec = model.embed("A young wizard learns magic and must hunt the shadow he released")
+# [0.0123, -0.0441, 0.0870, …]   1,536 numbers
+```
+
+Embed every book's summary once and store the vectors; embed each search query when it arrives; then find the books whose vectors are nearest. A query for "coming-of-age story about magic" finds Earthsea even though it shares no words with the summary. That's the difference from keyword search (**Beyond 5**).
+
+## Measuring closeness
+
+| Measure | Formula idea | Use |
+|---|---|---|
+| **Cosine similarity** | angle between vectors: dot product ÷ (length × length); 1 = same direction | text embeddings, the usual default |
+| **Dot product** | sum of products | same as cosine when vectors are normalised to length 1 |
+| **Euclidean (L2) distance** | straight-line distance | images, some models |
+
+Use whichever your embedding model was trained for; its documentation says.
+
+## pgvector: vectors in PostgreSQL
+
+```sql
+CREATE EXTENSION vector;
+ALTER TABLE books ADD COLUMN embedding vector(1536);
+
+-- the 5 nearest by cosine distance (<=>); <-> is L2, <#> is negative dot product
+SELECT title FROM books
+ORDER BY embedding <=> $1            -- $1 = the query's embedding
+LIMIT 5;
+
+CREATE INDEX ON books USING hnsw (embedding vector_cosine_ops);
+```
+
+Because it's PostgreSQL, you can combine similarity with ordinary filters and joins: `WHERE genre = 'Fantasy' AND copies > 0 ORDER BY embedding <=> $1 LIMIT 5`.
+
+## How the indexes work
+
+A full scan compares the query with every vector: exact but slow at millions of rows. Approximate nearest-neighbour (ANN) indexes avoid that:
+
+- **HNSW** (Hierarchical Navigable Small World) builds layers of graphs where each vector links to near neighbours; a search starts at the top layer and greedily walks closer. Fast and accurate; uses memory; slower to build. Tune `m`, `ef_construction` and, per query, `ef_search`.
+- **IVF** (inverted file) clusters vectors into lists and searches only the lists nearest the query. Smaller and quicker to build; tune `lists` and `probes`.
+
+"Approximate" means a search may occasionally miss a true neighbour. **Recall** (the share of true neighbours found) is the number to measure, along with speed.
+
+## Dedicated vector stores
+
+Pinecone, Weaviate, Qdrant, Milvus and Chroma specialise in vectors at very large scale, with metadata filters and hybrid search. MongoDB Atlas (`$vectorSearch`), Elasticsearch, Redis and Cassandra have vector search too. If your data already lives in PostgreSQL, pgvector is usually the simplest start.
+
+## Retrieval for AI assistants (RAG)
+
+Retrieval-augmented generation: split documents into chunks, embed and store them; for each question, embed it, fetch the nearest chunks, and give them to a language model as context so its answer is based on your documents. The database part is exactly this lesson. **Hybrid search**, combining vector similarity with keyword BM25 scores, often finds better chunks than either alone.
+
+<Callout kind="warn" title="Embeddings must match">
+Vectors from different models, or different versions of one model, aren't comparable. If you change the model, re-embed everything. Store the model name beside the vectors.
+</Callout>
+
+## Try it
+
+The playground's `book_vec` gives ten books a pretend three-number embedding (real ones are far longer): the first number is roughly "fantasy and science fiction", the second "romance", the third "literary". Run it to find the books most like A Wizard of Earthsea by cosine similarity.
+
+<Sql title="Books like this one" setup={VEC} sql={`SELECT b.title,
+  ROUND((v.x*q.x + v.y*q.y + v.z*q.z) /
+        (sqrt(v.x*v.x + v.y*v.y + v.z*v.z) * sqrt(q.x*q.x + q.y*q.y + q.z*q.z)), 3) AS similarity
+FROM book_vec v
+JOIN books b ON b.id = v.book_id
+JOIN book_vec q ON q.book_id = 7          -- the query: Earthsea's vector
+WHERE v.book_id <> 7
+ORDER BY similarity DESC
+LIMIT 3;`} />
+
+## Challenges
+
+<SqlCh setup={VEC} ask="Books like Pride and Prejudice (book 15): the 3 most similar other books by cosine similarity. Return title and similarity rounded to 3, most similar first." sol={`SELECT b.title,
+  ROUND((v.x*q.x + v.y*q.y + v.z*q.z) / (sqrt(v.x*v.x + v.y*v.y + v.z*v.z) * sqrt(q.x*q.x + q.y*q.y + q.z*q.z)), 3) AS similarity
+FROM book_vec v JOIN books b ON b.id = v.book_id JOIN book_vec q ON q.book_id = 15
+WHERE v.book_id <> 15 ORDER BY similarity DESC LIMIT 3;`} ordered start={`SELECT b.title FROM book_vec v JOIN books b ON b.id = v.book_id WHERE v.book_id <> 15 LIMIT 3;`} />
+
+<SqlCh setup={VEC} ask="A reader's query embeds to (0.2, 0.9, 0.35). Find the 3 nearest books by Euclidean (L2) distance: title and distance rounded to 3, nearest first." sol={`SELECT b.title,
+  ROUND(sqrt((v.x - 0.2)*(v.x - 0.2) + (v.y - 0.9)*(v.y - 0.9) + (v.z - 0.35)*(v.z - 0.35)), 3) AS distance
+FROM book_vec v JOIN books b ON b.id = v.book_id ORDER BY distance LIMIT 3;`} ordered start={`SELECT b.title, ROUND(abs(v.y - 0.9), 3) AS distance
+FROM book_vec v JOIN books b ON b.id = v.book_id ORDER BY distance LIMIT 3;`} />
+
+<SqlCh setup={VEC} ask="Combine similarity with a filter, as you would in pgvector: the 2 books most similar to book 7 that have more than 1 copy. Return title, copies and similarity rounded to 3." sol={`SELECT b.title, b.copies,
+  ROUND((v.x*q.x + v.y*q.y + v.z*q.z) / (sqrt(v.x*v.x + v.y*v.y + v.z*v.z) * sqrt(q.x*q.x + q.y*q.y + q.z*q.z)), 3) AS similarity
+FROM book_vec v JOIN books b ON b.id = v.book_id JOIN book_vec q ON q.book_id = 7
+WHERE v.book_id <> 7 AND b.copies > 1 ORDER BY similarity DESC LIMIT 2;`} ordered start={`SELECT b.title, b.copies,
+  ROUND((v.x*q.x + v.y*q.y + v.z*q.z) / (sqrt(v.x*v.x + v.y*v.y + v.z*v.z) * sqrt(q.x*q.x + q.y*q.y + q.z*q.z)), 3) AS similarity
+FROM book_vec v JOIN books b ON b.id = v.book_id JOIN book_vec q ON q.book_id = 7
+WHERE v.book_id <> 7 ORDER BY similarity DESC LIMIT 2;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What does an embedding model produce?", ["A summary", "A fixed-length vector of numbers where similar meanings are close", "A keyword list", "An index"], 1, "Distances between vectors stand for differences in meaning."],
+  ["Cosine similarity of 1 between two vectors means …", ["They are perpendicular", "They point in the same direction", "They are opposite", "One is zero"], 1, "0 means unrelated (perpendicular); -1 means opposite."],
+  ["What does an HNSW index trade?", ["Disk for security", "A little accuracy (recall) for much faster search", "Writes for reads only", "Nothing: it's exact"], 1, "Approximate search may miss a true neighbour; tune ef_search to balance."],
+  ["Why can't you compare vectors from two different embedding models?", ["They're different lengths only", "Each model places meanings in its own space, so distances across models mean nothing", "Licences forbid it", "You can"], 1, "Re-embed everything when you change models."],
+  ["In retrieval-augmented generation, what does the vector database do?", ["Generates the answer", "Finds the document chunks nearest to the question so they can be given to the model", "Trains the model", "Stores chat history only"], 1, "The language model then answers using those chunks as context."],
+]} />
+
+## Exercises
+
+### 1. Write the pgvector query
+
+Find the 10 in-stock Fantasy books nearest a query embedding `$1` by cosine distance.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT id, title, embedding <=> $1 AS distance
+FROM books
+WHERE genre = 'Fantasy' AND copies > 0
+ORDER BY embedding <=> $1
+LIMIT 10;
+```
+
+With a very selective filter, an HNSW index can return too few rows; pgvector's iterative scans (`hnsw.iterative_scan`) or a partial index help.
+
+</details>
+
+### 2. Normalise
+
+Why do many systems normalise vectors to length 1 before storing them?
+
+<details>
+<summary>Show the answer</summary>
+
+For unit vectors, cosine similarity equals the dot product, which is cheaper to compute (no square roots or division) and lets you use the fastest distance operators.
+
+</details>
+
+### 3. Keyword, vector or both?
+
+Users search a library catalogue by exact ISBN, by author name, and by vague descriptions like "sad book about a family in Dhaka". What do you use?
+
+<details>
+<summary>Show the answer</summary>
+
+ISBN: an ordinary indexed column. Author names: keyword full-text search (fuzzy for typos). Vague descriptions: vector search over summaries. A hybrid search that merges keyword and vector rankings handles mixed queries well.
+
+</details>
+
+## Build: "Find books like this one" with pgvector
+
+Run PostgreSQL with pgvector (`docker run -p 5432:5432 -e POSTGRES_PASSWORD=change-me pgvector/pgvector:pg17`). Write a one-paragraph summary for 30 or more books, embed each with an embedding model (a free local model from sentence-transformers works), store them in a `vector` column with an HNSW index, and build two features: "books like this one" on a book page, and a search box that embeds the query. Try five vague searches and note which results surprised you.

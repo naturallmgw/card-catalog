@@ -1,0 +1,191 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Redis"
+track: x
+module: x2
+meta: "about 50 minutes · Redis 7 and Valkey · strings, hashes, lists, sets, sorted sets, expiry, caching, pub/sub and streams · redis-cli style playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Redis keeps everything in memory and answers in well under a millisecond. It isn't a table store: it's a server of keys whose values are data structures, such as counters, lists, sets and ranked leaderboards. Learn the five core types, expiry, the caching patterns that put Redis in front of almost every busy website, and how Redis saves to disk."
+---
+import Fig from '../../components/Fig.astro';
+import Redis from '../../components/Redis.astro';
+import RedisCh from '../../components/RedisCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const BOARD = `ZADD board 120 ayesha 95 rafi 150 maya 80 nusrat 110 tanvir
+HSET book:7 title "A Wizard of Earthsea" copies 2 genre Fantasy`;
+
+## The picture
+
+<Fig name="x2-redis" wide caption="Every value lives in memory under a key, and each value is one of a few data structures. Most uses of Redis are one of three patterns: a cache in front of a database, a ranked leaderboard, or fast counters, sessions and queues." />
+
+Three ideas carry this lesson:
+
+1. **Keys point to data structures,** and each type has its own commands: you `INCR` a string, `HSET` a hash, `ZADD` a sorted set.
+2. **Every command is atomic** and Redis runs commands one at a time, so counters and leaderboards are safe without locks.
+3. **Memory first, disk second.** Redis is fastest as a cache or for data you could rebuild; it can persist, but it isn't usually the system of record.
+
+## Strings and counters
+
+```
+SET greeting "hello world"
+GET greeting                      → "hello world"
+SET session:abc ayesha EX 3600    → expires in an hour
+INCR page:views                   → (integer) 1, 2, 3 … atomically
+SET lock:report 1 NX EX 30        → set only if absent: a simple lock
+```
+
+Key names are just strings. The convention is `type:id:field`, like `user:42:cart`.
+
+## Hashes: a small record
+
+```
+HSET book:7 title "A Wizard of Earthsea" copies 2
+HGET book:7 title
+HINCRBY book:7 copies -1
+HGETALL book:7
+```
+
+A hash is like one row, or one flat document: good for objects you read and change field by field.
+
+## Lists, sets and sorted sets
+
+```
+LPUSH recent:3 "Beowulf"          # newest first
+LTRIM recent:3 0 9                # keep the 10 most recent
+LRANGE recent:3 0 -1
+
+SADD tags:7 magic young-adult     # unordered, unique
+SINTER tags:7 tags:3              # common tags
+
+ZADD board 120 ayesha 95 rafi     # members with a score, kept sorted
+ZINCRBY board 40 rafi
+ZREVRANGE board 0 9 WITHSCORES    # top 10
+ZREVRANK board rafi               # rafi's position, from 0
+```
+
+Sorted sets are why Redis runs so many leaderboards: adding a point and reading the top 10 both take a few microseconds, whatever the size.
+
+## Expiry
+
+`EXPIRE key seconds`, or `EX` on `SET`, makes a key disappear by itself. `TTL key` shows the seconds left (`-1` means no expiry, `-2` that the key is gone). Expiry is what makes Redis good for caches, sessions and rate limits.
+
+## Caching patterns
+
+**Cache-aside** (the common one):
+
+```python
+def get_book(id):
+    hit = r.get(f"book:{id}")
+    if hit: return json.loads(hit)
+    book = db.query("SELECT … FROM books WHERE id = %s", id)     # the real database
+    r.set(f"book:{id}", json.dumps(book), ex=300)                 # keep for 5 minutes
+    return book
+
+def update_book(id, changes):
+    db.execute("UPDATE books …")
+    r.delete(f"book:{id}")                                       # next read reloads it
+```
+
+Delete the cache entry when the data changes, and keep a TTL as a safety net. **Write-through** updates the cache on every write instead. Watch for a **stampede**: a popular key expires and a thousand requests hit the database at once; a short lock (`SET … NX`) or slightly random TTLs prevent it.
+
+**Rate limiting:** `INCR rate:ip:1.2.3.4:minute` and `EXPIRE` it on the first hit; refuse when it passes the limit.
+
+## Pub/sub and streams
+
+`PUBLISH channel message` delivers to everyone `SUBSCRIBE`d right now; nobody listening means the message is gone. **Streams** (`XADD`, `XREAD`, consumer groups) keep messages until they're acknowledged, so they work as a simple durable queue.
+
+## Saving to disk
+
+- **RDB snapshots:** the whole dataset written to a file every so often. Fast restarts; you can lose the last minutes.
+- **AOF (append-only file):** every write appended to a log, fsynced every second by default. Lose at most about a second.
+- Both together is a common production setting. Replication and Redis Sentinel or Cluster add copies and failover.
+
+<Callout kind="note" title="Redis, Valkey and the playground">
+In 2024 Redis changed its licence and the Linux Foundation forked it as Valkey, which works the same way for everything in this lesson. The playground is a small simulation of Redis commands written for this site, not the real server: it covers strings, hashes, lists, sets, sorted sets, expiry and MULTI.
+</Callout>
+
+## Try it
+
+One command per line, like typing into `redis-cli`. The playground starts with a leaderboard and a book hash.
+
+<Redis title="A live leaderboard" setup={BOARD} code={`ZINCRBY board 50 rafi
+ZREVRANGE board 0 2 WITHSCORES
+ZREVRANK board rafi
+HINCRBY book:7 copies -1
+HGETALL book:7`} />
+
+## Challenges
+
+<RedisCh ask="Count page views: increase the counter views:book:7 three times, then read it back with GET." sol={`INCR views:book:7
+INCR views:book:7
+INCR views:book:7
+GET views:book:7`} start={`SET views:book:7 1
+GET views:book:7`} />
+
+<RedisCh setup={BOARD} ask="Nusrat scores 100 more points. Add them, then show the top three players with their scores, highest first." sol={`ZINCRBY board 100 nusrat
+ZREVRANGE board 0 2 WITHSCORES`} start={`ZRANGE board 0 2 WITHSCORES`} />
+
+<RedisCh ask="Keep a member's five most recently viewed books: push book ids 3, 7, 15, 9, 12, 5 one at a time onto the front of recent:3 with LPUSH, then trim the list to five and show it." sol={`LPUSH recent:3 3
+LPUSH recent:3 7
+LPUSH recent:3 15
+LPUSH recent:3 9
+LPUSH recent:3 12
+LPUSH recent:3 5
+LTRIM recent:3 0 4
+LRANGE recent:3 0 -1`} start={`RPUSH recent:3 3 7 15 9 12 5
+LRANGE recent:3 0 -1`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Why are Redis counters safe when thousands of requests run INCR at once?", ["Redis uses row locks", "Each command is atomic and Redis executes commands one at a time", "INCR retries on conflict", "They aren't safe"], 1, "No two commands interleave, so INCR never loses an update."],
+  ["Which type fits a leaderboard best?", ["List", "Hash", "Sorted set", "String"], 2, "Members with scores, kept in order: ZINCRBY and ZREVRANGE are both fast."],
+  ["In cache-aside, what should happen when a book is updated in the database?", ["Nothing", "Delete (or update) the cached key so the next read loads fresh data", "Restart Redis", "Increase the TTL"], 1, "Otherwise readers keep seeing the old value until the TTL runs out."],
+  ["TTL returns -2. What does that mean?", ["Two seconds left", "The key doesn't exist", "The key never expires", "An error"], 1, "-1 means the key exists with no expiry."],
+  ["A PUBLISH is sent while no client is subscribed. What happens to the message?", ["It waits in a queue", "It's lost", "It's saved to disk", "Redis retries later"], 1, "Pub/sub is fire-and-forget. Use streams when messages must be kept."],
+]} />
+
+## Exercises
+
+### 1. A rate limiter
+
+Allow each IP 100 requests per minute. Write the commands for one request from 1.2.3.4 and say how the app decides.
+
+<details>
+<summary>Show the answer</summary>
+
+```
+INCR rate:1.2.3.4:2026-12-22T10:31
+EXPIRE rate:1.2.3.4:2026-12-22T10:31 60
+```
+
+Put the current minute in the key. If `INCR` returns more than 100, refuse the request. Run both in a `MULTI`/`EXEC` or a script so the expiry is never forgotten.
+
+</details>
+
+### 2. Choose the type
+
+For each, pick a Redis type: a user's shopping cart (item → quantity); the set of members online now; a queue of emails to send; a game's top 100 scores.
+
+<details>
+<summary>Show the answer</summary>
+
+Cart: hash (`HINCRBY cart:42 item:7 1`). Online now: set (`SADD online 3`), or a sorted set scored by last-seen time so stale members can be removed by score. Email queue: list (`LPUSH` / `BRPOP`) or a stream for durability. Top scores: sorted set.
+
+</details>
+
+### 3. What could go wrong?
+
+An app stores every user's profile only in Redis, with RDB snapshots every 15 minutes. The server crashes. What's lost, and what would you change?
+
+<details>
+<summary>Show the answer</summary>
+
+Up to 15 minutes of changes. Either keep profiles in a durable database with Redis as a cache, or turn on AOF with `appendfsync everysec` (at most about a second lost) and add a replica.
+
+</details>
+
+## Build: a cache and a live leaderboard
+
+Run Redis (or Valkey) in Docker: `docker run -p 6379:6379 redis:7`. In Python or Node, put a cache-aside layer in front of a slow function that reads a book from your SQL library (add a 200 ms sleep to feel the difference), and measure response times with and without the cache. Then build a leaderboard API: `POST /score` with `ZINCRBY`, and `GET /top` with `ZREVRANGE … WITHSCORES`.

@@ -1,0 +1,182 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Graph databases and Cypher"
+track: x
+module: x3
+meta: "about 50 minutes · Neo4j and Cypher, with the same queries in recursive SQL · SQL playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Some questions are all about connections: friends of friends, the shortest route, readers who borrowed this also borrowed that. Graph databases store relationships as first-class data, so following them is cheap however deep you go. Learn nodes, relationships and properties in Neo4j, the MATCH patterns of Cypher, and how the same questions look in recursive SQL."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const FOLLOWS = `CREATE TABLE follows (a INTEGER REFERENCES members(id), b INTEGER REFERENCES members(id), PRIMARY KEY (a, b));
+INSERT INTO follows VALUES (1,2),(2,3),(3,5),(1,4),(4,5),(5,6),(2,1),(6,3);`;
+
+## The picture
+
+<Fig name="x3-graph" wide caption="Members and books are nodes; BORROWED and WRITTEN_BY are relationships with a direction. Ayesha and Nusrat are connected through a book they both borrowed: a two-step path the database can follow directly." />
+
+Three ideas carry this lesson:
+
+1. **A graph is nodes, relationships and properties.** Relationships have a type and a direction, and can carry data, such as the loan date.
+2. **Cypher draws the pattern you're looking for:** `(m:Member)-[:BORROWED]->(b:Book)`.
+3. **Graph databases follow links by pointer**, so deep or variable-length paths stay fast. In SQL, each step is another join or another round of recursion.
+
+## The model
+
+```cypher
+CREATE (a:Member {id: 1, name: "Ayesha Rahman", city: "Dhaka"})
+CREATE (b:Book {id: 3, title: "One Hundred Years of Solitude", genre: "Fiction"})
+CREATE (g:Author {name: "Gabriel García Márquez", country: "Colombia"})
+CREATE (a)-[:BORROWED {loaned: date("2026-09-01"), returned: date("2026-09-14")}]->(b)
+CREATE (b)-[:WRITTEN_BY]->(g)
+```
+
+Labels (`Member`, `Book`) group nodes like table names; properties are key-value pairs; relationship types are verbs in capitals.
+
+## MATCH patterns
+
+```cypher
+// what has Ayesha borrowed?
+MATCH (m:Member {name: "Ayesha Rahman"})-[:BORROWED]->(b:Book)
+RETURN b.title
+
+// readers who borrowed this also borrowed …
+MATCH (b:Book {id: 3})<-[:BORROWED]-(m:Member)-[:BORROWED]->(other:Book)
+WHERE other <> b
+RETURN other.title, count(DISTINCT m) AS readers
+ORDER BY readers DESC LIMIT 5
+
+// authors whose books Dhaka members read
+MATCH (:Member {city: "Dhaka"})-[:BORROWED]->(:Book)-[:WRITTEN_BY]->(a:Author)
+RETURN DISTINCT a.name
+```
+
+Arrows show direction; `-[:BORROWED]-` without an arrow matches either direction. `count`, `collect` and `ORDER BY` work much as in SQL.
+
+## Paths
+
+```cypher
+// people Ayesha follows, up to 3 steps away
+MATCH (a:Member {id: 1})-[:FOLLOWS*1..3]->(x:Member) RETURN DISTINCT x.name
+
+// the shortest chain from Ayesha to Sam
+MATCH p = shortestPath((a:Member {id: 1})-[:FOLLOWS*]->(s:Member {id: 6}))
+RETURN [n IN nodes(p) | n.name], length(p)
+```
+
+`*1..3` is a variable-length relationship: any path of 1 to 3 steps. This is where graphs shine.
+
+## The same in SQL
+
+Recursive CTEs (**SQL 13**) can walk a graph stored as an edge table:
+
+```sql
+WITH RECURSIVE walk(node, path, hops) AS (
+  SELECT 1, ',1,', 0
+  UNION ALL
+  SELECT f.b, w.path || f.b || ',', w.hops + 1
+  FROM walk w JOIN follows f ON f.a = w.node
+  WHERE instr(w.path, ',' || f.b || ',') = 0     -- don't revisit a node
+    AND w.hops < 5)
+SELECT path, hops FROM walk WHERE node = 6 ORDER BY hops LIMIT 1;
+```
+
+It works, and for shallow questions on modest data SQL is perfectly fine. As paths get deeper the number of partial paths explodes, and each step is a join the database must plan. Graph databases store each node's relationships next to it ("index-free adjacency"), so a step costs about the same whatever the total size.
+
+## When to use a graph database
+
+**Good fits:** social networks, recommendations, fraud rings (accounts sharing devices and cards), access control with nested groups, network and dependency maps, knowledge graphs.
+
+**Poor fits:** reports that aggregate over everything (sales per month), simple CRUD apps, data that's mostly tabular. Many teams keep their main data in PostgreSQL and copy the relationship-heavy part into Neo4j, or use PostgreSQL's Apache AGE extension to run Cypher inside PostgreSQL.
+
+<Callout kind="note" title="Running Cypher yourself">
+<code>docker run -p 7474:7474 -p 7687:7687 -e NEO4J_AUTH=neo4j/change-me neo4j:5</code>, then open http://localhost:7474 for the Neo4j Browser. Neo4j's free AuraDB tier works too. The playground on this page is SQLite, so you practise the SQL side of each question.
+</Callout>
+
+## Try it
+
+The playground adds a `follows` table (who follows whom, by member id). Run it to find the shortest chain from Ayesha (1) to Sam (6).
+
+<Sql title="Shortest path in SQL" setup={FOLLOWS} sql={`WITH RECURSIVE walk(node, path, hops) AS (
+  SELECT 1, ',1,', 0
+  UNION ALL
+  SELECT f.b, w.path || f.b || ',', w.hops + 1
+  FROM walk w JOIN follows f ON f.a = w.node
+  WHERE instr(w.path, ',' || f.b || ',') = 0 AND w.hops < 5)
+SELECT path, hops FROM walk WHERE node = 6 ORDER BY hops LIMIT 1;`} />
+
+## Challenges
+
+<SqlCh ask="Readers who borrowed book 3 also borrowed …: list the other books borrowed by members who borrowed book 3, as title and readers (the number of such members), most readers first, then by title." sol={`SELECT b2.title, COUNT(DISTINCT l2.member_id) AS readers
+FROM loans l1
+JOIN loans l2 ON l2.member_id = l1.member_id AND l2.book_id <> l1.book_id
+JOIN books b2 ON b2.id = l2.book_id
+WHERE l1.book_id = 3
+GROUP BY b2.id ORDER BY readers DESC, b2.title;`} ordered start={`SELECT b.title FROM loans l JOIN books b ON b.id = l.book_id WHERE l.book_id = 3;`} />
+
+<SqlCh setup={FOLLOWS} ask="Everyone Ayesha (1) can reach by following up to 2 steps, excluding Ayesha herself. Show the distinct member names in alphabetical order." sol={`WITH RECURSIVE walk(node, hops) AS (
+  SELECT 1, 0
+  UNION
+  SELECT f.b, w.hops + 1 FROM walk w JOIN follows f ON f.a = w.node WHERE w.hops < 2)
+SELECT DISTINCT m.name FROM walk w JOIN members m ON m.id = w.node WHERE w.node <> 1 ORDER BY m.name;`} ordered start={`SELECT m.name FROM follows f JOIN members m ON m.id = f.b WHERE f.a = 1 ORDER BY m.name;`} />
+
+<SqlCh setup={FOLLOWS} ask="'People you may know': members exactly two steps from Ayesha (1) whom she doesn't already follow, and who aren't Ayesha. Show their ids in order." sol={`SELECT DISTINCT f2.b AS id
+FROM follows f1 JOIN follows f2 ON f2.a = f1.b
+WHERE f1.a = 1 AND f2.b <> 1 AND f2.b NOT IN (SELECT b FROM follows WHERE a = 1)
+ORDER BY id;`} ordered start={`SELECT DISTINCT f2.b AS id FROM follows f1 JOIN follows f2 ON f2.a = f1.b WHERE f1.a = 1 ORDER BY id;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["In a property graph, what can a relationship have?", ["Only a direction", "A type, a direction and properties", "Only a name", "Nothing: it's a foreign key"], 1, "A BORROWED relationship can carry the loan and return dates."],
+  ["What does (m:Member)-[:BORROWED]->(b:Book) describe?", ["A table join", "A pattern: a Member node with an outgoing BORROWED relationship to a Book node", "A function call", "An index"], 1, "Cypher patterns are drawn with parentheses for nodes and arrows for relationships."],
+  ["What does -[:FOLLOWS*1..3]-> match?", ["Exactly 3 FOLLOWS relationships", "Paths of 1 to 3 FOLLOWS relationships", "The first 3 nodes", "Any relationship type"], 1, "Variable-length patterns are where graph databases beat repeated joins."],
+  ["Why do deep path queries get slower in SQL than in a graph database?", ["SQL can't do recursion", "Each step is another join over the edge table, and partial paths multiply", "SQL has no indexes", "They don't"], 1, "Graph databases jump from a node straight to its neighbours."],
+  ["Which job suits a graph database least?", ["Fraud rings sharing devices", "Friend recommendations", "Monthly sales totals by region", "Nested permission groups"], 2, "Big aggregations over everything are relational or analytics work."],
+]} />
+
+## Exercises
+
+### 1. Write the Cypher
+
+Members from Dhaka who borrowed a book by an author from the USA.
+
+<details>
+<summary>Show the answer</summary>
+
+```cypher
+MATCH (m:Member {city: "Dhaka"})-[:BORROWED]->(:Book)-[:WRITTEN_BY]->(:Author {country: "USA"})
+RETURN DISTINCT m.name
+```
+
+</details>
+
+### 2. Model it as a graph
+
+An online course site has students, courses, prerequisites between courses, and enrolments with grades. Sketch the labels and relationship types.
+
+<details>
+<summary>Show the answer</summary>
+
+Nodes `(:Student)`, `(:Course)`. Relationships `(:Student)-[:ENROLLED {grade, term}]->(:Course)` and `(:Course)-[:REQUIRES]->(:Course)`. "Everything I must take before Databases 2" is `MATCH (:Course {code:"DB2"})-[:REQUIRES*]->(c) RETURN c`.
+
+</details>
+
+### 3. Graph or SQL?
+
+A library wants "members who borrowed this also borrowed" on each book page, with 20,000 books and 2 million loans. Do you need Neo4j?
+
+<details>
+<summary>Show the answer</summary>
+
+Probably not. The question is two steps deep, and a SQL self-join with indexes on `loans (book_id)` and `loans (member_id)` handles it, especially if the result is cached or precomputed nightly into a `book_also_borrowed` table. A graph database earns its place when paths are deep, variable or exploratory.
+
+</details>
+
+## Build: "Readers who borrowed this also borrowed" in Cypher
+
+Run Neo4j in Docker, load the library's members, books, authors and loans as nodes and relationships (from CSV with `LOAD CSV`, or with a small script), and write three queries: also-borrowed for a book, the authors a member has read, and the shortest FOLLOWS chain between two members. Then write the also-borrowed query in SQL and compare the two side by side.

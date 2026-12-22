@@ -1,0 +1,5 @@
+---
+// A redis-cli style playground. code = commands, one per line. setup = commands run first.
+const { code = 'PING', title = 'Redis playground', setup } = Astro.props;
+---
+<div class="redispg" data-code={code} data-title={title} data-setup={setup}></div>

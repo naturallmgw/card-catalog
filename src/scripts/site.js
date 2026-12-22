@@ -133,3 +133,4 @@ if (deck) {
 if ($('.sqlpg, .sqlch, .joinviz')) import('./sqlpg.js');
 if ($('.mongopg, .mongoch, .pipeviz')) import('./mongopg.js');
 if ($('.btree, .calc')) import('./btree.js');
+if ($('.redispg, .redisch')) import('./redispg.js');

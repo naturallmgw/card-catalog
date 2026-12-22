@@ -1,0 +1,173 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "SQLite"
+track: x
+module: x1
+meta: "about 45 minutes · SQLite 3.4x · type affinity, STRICT tables, WAL mode, PRAGMA settings · real SQLite in the playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "SQLite is the most widely used database in the world, and it isn't a server at all: it's a library inside your program, and the whole database is one file. Learn how its flexible typing works, why WAL mode matters, which PRAGMA settings to change, and when SQLite is exactly the right choice, then build a save-game system with it."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="x1-sqlite" wide caption="SQLite is a library linked into your app. There's no server process and no network port: your program reads and writes one database file (plus a write-ahead log file in WAL mode)." />
+
+Three ideas carry this lesson:
+
+1. **SQLite is embedded:** no install, no server, no users. Opening a file is connecting.
+2. **Types are flexible by default** (type affinity). STRICT tables give you the checks other databases have.
+3. **It's built for one machine with many readers and one writer at a time.** That covers far more apps than people expect.
+
+## Where SQLite is used
+
+Every Android and iOS phone (contacts, messages, app data), every major browser (history, bookmarks), desktop apps such as Lightroom, many games' save files and settings, embedded devices, and as a file format for data exchange. Every playground on this site is SQLite compiled to WebAssembly.
+
+```bash
+sqlite3 library.db          # opens (or creates) the file
+sqlite> .tables
+sqlite> .schema books
+sqlite> .mode table
+sqlite> SELECT * FROM books LIMIT 3;
+sqlite> .quit
+```
+
+From code it's one line: `sqlite3.connect("library.db")` in Python (built in), `new Database("library.db")` with better-sqlite3 in Node, `Microsoft.Data.Sqlite` in C#.
+
+## Type affinity
+
+A column's declared type is a preference, not a rule. SQLite converts a value to the column's **affinity** if it can, and stores it as it is if it can't:
+
+```sql
+CREATE TABLE t (a INTEGER, b TEXT, c);
+INSERT INTO t VALUES ('42', 42, '42'), ('abc', 1.5, 3);
+SELECT a, typeof(a), b, typeof(b), c, typeof(c) FROM t;
+-- 42  integer | 42  text | 42  text
+-- abc text    | 1.5 text | 3   integer
+```
+
+`'42'` into an INTEGER column becomes the integer 42; `'abc'` can't, so it's stored as text. A column with no type keeps whatever it's given. This is unlike every other database here, and it lets bad data in quietly.
+
+**STRICT tables** (SQLite 3.37+) enforce the types:
+
+```sql
+CREATE TABLE saves (id INTEGER PRIMARY KEY, slot INTEGER NOT NULL, data TEXT) STRICT;
+INSERT INTO saves (slot) VALUES ('abc');   -- Error: cannot store TEXT value in INTEGER column
+```
+
+Allowed STRICT types: `INTEGER`, `REAL`, `TEXT`, `BLOB`, `ANY`. There's no separate date type: store ISO text (`'2026-12-22 10:30:00'`) or Unix seconds, and use `date()`, `datetime()`, `strftime()` and `unixepoch()`.
+
+## PRAGMA settings worth changing
+
+PRAGMAs configure SQLite per connection or per file:
+
+```sql
+PRAGMA foreign_keys = ON;        -- off by default, for old compatibility; set it on every connection
+PRAGMA journal_mode = WAL;       -- write-ahead log: readers don't block the writer
+PRAGMA synchronous = NORMAL;     -- with WAL: fast and safe against app crashes
+PRAGMA busy_timeout = 5000;      -- wait up to 5 s for a lock instead of failing at once
+PRAGMA integrity_check;          -- verify the file
+```
+
+Forgetting `foreign_keys = ON` is the most common SQLite bug: your `REFERENCES` clauses are silently ignored.
+
+## WAL mode and concurrency
+
+In the default rollback-journal mode, a writer locks the whole file, so readers wait. In **WAL mode**, changes go to a separate `-wal` file first; readers keep reading the main file and see a consistent snapshot while one writer appends. Checkpoints copy the WAL back into the main file from time to time.
+
+Still, SQLite allows **one writer at a time**. Thousands of reads per second and a steady stream of short writes are fine; many processes writing all the time are not.
+
+## When SQLite is the right answer
+
+**Yes:** apps and games storing local data, desktop and mobile apps, tests and prototypes, small to medium websites on one server (with WAL), data analysis files, caches, configuration, embedded devices.
+
+**No:** many servers writing to one database, network file systems (locking breaks), heavy concurrent writes, or when you need users, roles and remote access.
+
+<Callout kind="tip" title="Backing up a live SQLite file">
+Don't copy the file while the app writes to it. Use <code>VACUUM INTO 'backup.db'</code> or the <code>.backup</code> command, which take a consistent copy.
+</Callout>
+
+## Try it
+
+The playground is real SQLite. Run it to see affinity at work, then try the same insert into a STRICT table.
+
+<Sql title="Type affinity" blank sql={`CREATE TABLE t (a INTEGER, b TEXT, c);
+INSERT INTO t VALUES ('42', 42, '42'), ('abc', 1.5, 3);
+SELECT a, typeof(a), b, typeof(b), c, typeof(c) FROM t;
+SELECT sqlite_version();`} />
+
+## Challenges
+
+<SqlCh blank ask="Create a STRICT table saves (slot INTEGER PRIMARY KEY, player TEXT NOT NULL, level INTEGER NOT NULL, saved TEXT NOT NULL), then save slot 1 for player 'Mahi' at level 3 on '2026-12-22 10:00'. The check reads the table." sol={`CREATE TABLE saves (slot INTEGER PRIMARY KEY, player TEXT NOT NULL, level INTEGER NOT NULL, saved TEXT NOT NULL) STRICT;
+INSERT INTO saves VALUES (1, 'Mahi', 3, '2026-12-22 10:00');`} check={`SELECT slot, player, level, saved, typeof(level) FROM saves;`} start={`CREATE TABLE saves (slot, player, level, saved);
+INSERT INTO saves VALUES (1, 'Mahi', '3', '2026-12-22 10:00');`} />
+
+<SqlCh blank setup={`CREATE TABLE saves (slot INTEGER PRIMARY KEY, player TEXT NOT NULL, level INTEGER NOT NULL, saved TEXT NOT NULL) STRICT;
+INSERT INTO saves VALUES (1, 'Mahi', 3, '2026-12-22 10:00');`} ask="Saving over a slot: write one statement that saves slot 1 as level 4 at '2026-12-22 11:30', inserting if the slot is empty and updating it if not (an upsert with ON CONFLICT). The check reads slot 1." sol={`INSERT INTO saves VALUES (1, 'Mahi', 4, '2026-12-22 11:30')
+ON CONFLICT (slot) DO UPDATE SET level = excluded.level, saved = excluded.saved;`} check={`SELECT * FROM saves WHERE slot = 1;`} start={`INSERT OR IGNORE INTO saves VALUES (1, 'Mahi', 4, '2026-12-22 11:30');`} />
+
+<SqlCh ask="Audit a column's stored types: show typeof(year) as type and how many books have each, grouped by type. On a clean table you'll see one type; on data loaded from a CSV you'd often see text mixed in." sol={`SELECT typeof(year) AS type, COUNT(*) AS n FROM books GROUP BY typeof(year);`} start={`SELECT year FROM books;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["How does an app connect to SQLite?", ["Over TCP port 5432", "It opens a file through the SQLite library linked into the app", "Through a socket to sqlited", "With a username and password"], 1, "There is no server: the library reads and writes the database file directly."],
+  ["You insert '42' into a column declared INTEGER in an ordinary SQLite table. What's stored?", ["The text '42'", "The integer 42, because of type affinity", "An error", "NULL"], 1, "SQLite converts the value to the column's affinity when it can; 'abc' would be stored as text."],
+  ["Which setting makes SQLite enforce REFERENCES clauses?", ["PRAGMA strict = ON", "PRAGMA foreign_keys = ON", "It's always on", "PRAGMA integrity_check"], 1, "It's off by default and must be set on every new connection."],
+  ["What does WAL mode improve?", ["It allows many writers at once", "Readers no longer wait for the writer, and writes are faster", "It encrypts the file", "It removes the need for backups"], 1, "There is still only one writer at a time."],
+  ["Which job is a poor fit for SQLite?", ["A phone app's local data", "A game's save files", "Ten web servers all writing to one shared database file over a network drive", "A test database"], 2, "Many writers on different machines, and network file systems, are where a client-server database belongs."],
+]} />
+
+## Exercises
+
+### 1. Open it properly
+
+Write the Python code that opens `game.db` with foreign keys on, WAL mode and a 5-second busy timeout.
+
+<details>
+<summary>Show the answer</summary>
+
+```python
+import sqlite3
+con = sqlite3.connect("game.db", timeout=5)   # busy timeout in seconds
+con.execute("PRAGMA foreign_keys = ON")
+con.execute("PRAGMA journal_mode = WAL")
+con.execute("PRAGMA synchronous = NORMAL")
+```
+
+`journal_mode = WAL` is stored in the file, so it stays on; `foreign_keys` must be set on every connection.
+
+</details>
+
+### 2. Dates in SQLite
+
+How many days was loan 1 out? Write it with SQLite's date functions.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT julianday(returned) - julianday(loaned) AS days FROM loans WHERE id = 1;   -- 13.0
+```
+
+`unixepoch(returned) - unixepoch(loaned)` gives seconds instead.
+
+</details>
+
+### 3. SQLite or a server?
+
+A team of five builds a web app expected to reach 20,000 users, running on one virtual machine. Is SQLite reasonable?
+
+<details>
+<summary>Show the answer</summary>
+
+Often yes: one machine, mostly reads, short writes, with WAL mode, a busy timeout and regular `VACUUM INTO` backups. Plan for PostgreSQL if you'll need several app servers, heavy concurrent writes, or managed backups and replicas. Keep your SQL portable so the move is easy.
+
+</details>
+
+## Build: a save-game system that stores data in SQLite
+
+In Python, C# or JavaScript (Node), create `saves.db` with STRICT tables for `slots` (slot, player, level, play time, saved at) and `inventory` (slot, item, quantity) linked by a foreign key. Write `save(slot, state)` as one transaction that upserts the slot and replaces its inventory, and `load(slot)` that returns the whole state. Turn on WAL and foreign keys, and back the file up with `VACUUM INTO`.
