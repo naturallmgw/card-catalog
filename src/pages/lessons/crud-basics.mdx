@@ -1,0 +1,178 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "CRUD basics"
+track: m
+module: m2
+meta: "about 45 minutes · insertOne and insertMany, find and findOne, updateOne and updateMany, deleteOne and deleteMany, replaceOne · live shell · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Create, read, update, delete: the four things every app does with its data. Learn MongoDB's methods for each, what they return, how sort, limit and projection shape what you read, and the mistakes that cost people data, like an update without $set or a deleteMany with an empty filter."
+---
+import Fig from '../../components/Fig.astro';
+import Mongo from '../../components/Mongo.astro';
+import MongoCh from '../../components/MongoCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="m2-crud" wide caption="Four groups of methods, and every one takes a filter document that picks which documents it acts on. Writes return a small result document saying what happened." />
+
+Three ideas carry this lesson:
+
+1. **A filter is a document:** `{ genre: "Poetry" }` means "where genre equals Poetry". `{}` matches everything.
+2. **`One` methods act on the first match; `Many` methods act on all matches.** Pick deliberately.
+3. **Updates use operators** like `$set`. Without one, `replaceOne` swaps in a whole new document.
+
+## Create
+
+```js
+db.books.insertOne({ title: "Dune", year: 1965, genre: "Science fiction", copies: 1 })
+// { acknowledged: true, insertedId: ObjectId("…") }
+
+db.books.insertMany([
+  { title: "Foundation", year: 1951, genre: "Science fiction" },
+  { title: "Matigari",   year: 1986, genre: "Fiction" }
+])
+// { acknowledged: true, insertedIds: { '0': ObjectId("…"), '1': ObjectId("…") } }
+```
+
+`insertMany` stops at the first error by default (an ordered insert). Pass `{ ordered: false }` to insert every valid document and report the failures together. Inserting into a collection that doesn't exist creates it.
+
+## Read
+
+```js
+db.books.find({ genre: "Poetry" })                  // all matches, as a cursor
+db.books.findOne({ _id: 7 })                        // the first match, or null
+db.books.find({}, { title: 1, year: 1, _id: 0 })   // projection: which fields
+db.books.find().sort({ year: -1 }).limit(3)        // newest three
+db.books.find().sort({ title: 1 }).skip(10).limit(10)  // page 2
+db.books.countDocuments({ genre: "Fiction" })
+db.books.distinct("genre")
+```
+
+`find` returns a **cursor**, which fetches results in batches as you read them; mongosh prints the first 20. In a projection, `1` includes a field and `0` excludes it; you can't mix the two except for `_id`. Sort `1` is ascending and `-1` descending.
+
+## Update
+
+```js
+db.books.updateOne({ _id: 7 }, { $set: { copies: 3 } })
+// { acknowledged: true, matchedCount: 1, modifiedCount: 1 }
+
+db.books.updateMany({ genre: "Science fiction" }, { $inc: { copies: 1 } })
+
+db.books.updateOne({ isbn: "9780441013593" }, { $set: { title: "Dune" } }, { upsert: true })
+// inserts if nothing matched
+```
+
+`matchedCount` says how many documents matched the filter; `modifiedCount` how many actually changed (setting a field to the value it already has doesn't count). **MongoDB 4** covers every update operator.
+
+## Replace
+
+```js
+db.books.replaceOne({ _id: 7 }, { title: "A Wizard of Earthsea", year: 1968 })
+```
+
+The whole document except `_id` is replaced: fields you leave out are gone. Use it when you really mean "this is the new document", for example after editing it in full in your app.
+
+## Delete
+
+```js
+db.loans.deleteOne({ _id: 15 })
+db.loans.deleteMany({ returned: { $ne: null } })
+// { acknowledged: true, deletedCount: 8 }
+```
+
+<Callout kind="warn" title="Two ways to lose data">
+<code>deleteMany({})</code> deletes every document: an empty filter matches all. And in older drivers, <code>update(filter, {'{'} copies: 3 {'}'})</code> without <code>$set</code> replaced the whole document with <code>{'{'} copies: 3 {'}'}</code>. Today <code>updateOne</code> rejects a document without operators, but <code>replaceOne</code> does exactly that on purpose. Run the same filter with <code>find</code> first to see what you're about to change.
+</Callout>
+
+## The same four in SQL
+
+| MongoDB | SQL |
+|---|---|
+| `insertOne({…})` | `INSERT INTO … VALUES (…)` |
+| `find({ genre: "Poetry" }, { title: 1 })` | `SELECT title FROM books WHERE genre = 'Poetry'` |
+| `updateMany({ … }, { $set: { … } })` | `UPDATE … SET … WHERE …` |
+| `deleteMany({ … })` | `DELETE FROM … WHERE …` |
+
+## Try it
+
+The script adds a book, changes it and reads it back. Each line's result isn't shown, only the last statement's, so `print` shows the steps.
+
+<Mongo title="Create, update, read" code={`const r = db.books.insertOne({ _id: 18, title: "Dune", year: 1965, genre: "Science fiction", copies: 1 });
+print("inserted", r.insertedId);
+const u = db.books.updateOne({ _id: 18 }, { $set: { copies: 2 } });
+print("matched", u.matchedCount, "modified", u.modifiedCount);
+db.books.find({ genre: "Science fiction" }, { title: 1, copies: 1 }).sort({ title: 1 })`} />
+
+## Challenges
+
+<MongoCh ask="List the titles and years (no _id) of the three oldest books, oldest first." sol={`db.books.find({}, { title: 1, year: 1, _id: 0 }).sort({ year: 1 }).limit(3)`} ordered start={`db.books.find({}, { title: 1, year: 1, _id: 0 })`} />
+
+<MongoCh ask="Member 4, Rafi Ahmed, has moved to Dhaka. Update their city. The check reads member 4." sol={`db.members.updateOne({ _id: 4 }, { $set: { city: "Dhaka" } })`} check={`db.members.findOne({ _id: 4 })`} start={`db.members.findOne({ _id: 4 })`} />
+
+<MongoCh ask="Delete every loan that has been returned (returned is not null). The check lists the _ids of the loans left." sol={`db.loans.deleteMany({ returned: { $ne: null } })`} check={`db.loans.find({}, { _id: 1 })`} start={`db.loans.deleteOne({ returned: { $ne: null } })`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What does db.books.find({}) return?", ["Nothing", "A cursor over every document in books", "The first document", "An error: the filter is empty"], 1, "An empty filter matches all documents."],
+  ["updateOne matched 1 document but modifiedCount is 0. Why might that be?", ["The update failed", "The new value equals the old one, so nothing changed", "The document was deleted", "The collection is read-only"], 1, "Matched means the filter found it; modified means a value actually changed."],
+  ["What does replaceOne({ _id: 7 }, { title: 'X' }) do to book 7's other fields?", ["Keeps them", "Removes them: the new document is just _id and title", "Doubles them", "Moves them to an archive"], 1, "Replace swaps the whole document. Use updateOne with $set to change one field."],
+  ["Which projection returns titles without _id?", ["{ title: 0 }", "{ title: 1, _id: 0 }", "{ _id: 1 }", "{ title: true, _id: true }"], 1, "Include title, exclude _id, which is included unless you say otherwise."],
+  ["insertMany with the default ordered: true hits a duplicate _id on the third of five documents. What happens?", ["All five are inserted", "None are inserted", "The first two are inserted and the rest are not", "Only the duplicate is skipped"], 2, "Ordered inserts stop at the first error. With ordered: false, the other four go in."],
+]} />
+
+## Exercises
+
+### 1. Write the SQL
+
+Translate `db.loans.find({ "member.city": "Dhaka" }, { "book.title": 1, _id: 0 }).sort({ loaned: -1 })` into SQL on the relational library.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT b.title
+FROM loans l
+JOIN members m ON m.id = l.member_id
+JOIN books b ON b.id = l.book_id
+WHERE m.city = 'Dhaka'
+ORDER BY l.loaned DESC;
+```
+
+The MongoDB version needs no join because each loan carries copies of the member's city and the book's title.
+
+</details>
+
+### 2. One or many?
+
+The app runs `db.members.updateOne({ city: "Sylhet" }, { $set: { region: "North-east" } })`. What's the bug?
+
+<details>
+<summary>Show the answer</summary>
+
+`updateOne` changes only the first member from Sylhet. Use `updateMany` to tag all of them. Check with `countDocuments({ city: "Sylhet" })` before and `countDocuments({ region: "North-east" })` after.
+
+</details>
+
+### 3. Safe deletes
+
+Write a two-step routine for deleting all loans older than 2026-01-01 that lets you check before you delete.
+
+<details>
+<summary>Show the answer</summary>
+
+```js
+const filter = { loaned: { $lt: ISODate("2026-01-01") } };
+db.loans.countDocuments(filter);     // check the number first
+db.loans.find(filter).limit(5);      // and look at a few
+db.loans.deleteMany(filter);         // then delete with the same filter
+```
+
+Keeping the filter in one variable makes sure you delete exactly what you checked.
+
+</details>
+
+## Build: add, find, change and remove books from the shell
+
+In mongosh on your own database, insert five new books with `insertMany`, list them newest first, give two of them an extra copy with one `updateMany`, replace one with a corrected version, and delete one. After each step, print the result document and say in a comment what each number in it means.

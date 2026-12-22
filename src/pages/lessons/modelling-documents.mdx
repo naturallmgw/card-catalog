@@ -1,0 +1,166 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Modelling documents"
+track: m
+module: m5
+meta: "about 55 minutes · embed or reference, one-to-few, one-to-many, one-to-squillions, design patterns, $jsonSchema validation · live shell · 3 challenges · 5-question quiz · 3 exercises"
+lede: "In SQL you normalise first and write queries later. In MongoDB you start from the queries: what does each screen read, and what changes together? Learn when to embed and when to reference, how relationship size changes the answer, the named patterns (subset, extended reference, bucket, computed, outlier), and how to put rules back with schema validation."
+---
+import Fig from '../../components/Fig.astro';
+import Mongo from '../../components/Mongo.astro';
+import MongoCh from '../../components/MongoCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const EMBED = `db.members.find().forEach(m => db.members_embed.insertOne({ ...m,
+  loans: db.loans.find({ "member.id": m._id }, { _id: 1, book: 1, loaned: 1, returned: 1 }).toArray() }))`;
+
+## The picture
+
+<Fig name="m5-model" wide caption="Embed what you read together and what stays small; reference what grows without limit or is shared; and copy in just the few fields a screen shows (an extended reference)." />
+
+Three ideas carry this lesson:
+
+1. **Model for your reads.** Data that's read together is stored together.
+2. **Size decides.** A few items embed well; thousands, or a list that grows forever, don't.
+3. **Copying data is allowed, on purpose.** Every copy is a promise to update it, so copy fields that rarely change.
+
+## Embed or reference?
+
+| Embed when | Reference when |
+|---|---|
+| the child is read with the parent nearly every time | the child is read on its own, or by many parents |
+| the child has no life of its own (an address) | the child is large or changes often |
+| the number of children is small and bounded | the number of children grows without limit |
+| you want one atomic write for parent and children | many documents point at the same thing (an author of 40 books) |
+
+## Relationship size
+
+- **One-to-few** (a member's two phone numbers): embed an array.
+- **One-to-many** (an author's hundred books): reference. Store `author_id` in each book, or an array of book ids in the author if you always read them from the author's side.
+- **One-to-squillions** (every loan a member ever makes, sensor readings): always reference from the child: `member_id` in each loan. An embedded array would grow toward the 16 MB document limit and make every update of the member slower.
+
+## Patterns with names
+
+- **Extended reference:** a reference plus copies of the fields you show. Each loan in the playground stores `member: { id, name, city }`, so a loan list needs no lookup.
+- **Subset:** embed the 10 most recent reviews in the book; keep all reviews in their own collection.
+- **Computed:** store totals you'd otherwise recompute on every read (`loanCount`, `avgStars`) and update them with `$inc` when things change.
+- **Bucket:** group many small time-series items into one document per hour or per sensor-day: `{ sensor: 42, day: "2026-12-22", readings: [ … up to 1,440 … ] }`.
+- **Outlier:** design for the normal case and handle the rare huge one separately: a book with 50,000 reviews gets an `overflow: true` flag and extra documents.
+- **Polymorphic:** different shapes in one collection (books, DVDs, magazines in `items`) with a `type` field, since documents don't need the same fields.
+
+## Schema validation
+
+Documents don't need the same fields, but you can require them:
+
+```js
+db.createCollection("members", {
+  validator: { $jsonSchema: {
+    bsonType: "object",
+    required: ["name", "city", "joined"],
+    properties: {
+      name:   { bsonType: "string", minLength: 1 },
+      city:   { bsonType: "string" },
+      joined: { bsonType: "date" },
+      email:  { bsonType: "string", pattern: "^.+@.+$" },
+      list:   { bsonType: "array", maxItems: 200 }
+    }
+  } },
+  validationLevel: "strict",     // or "moderate": only check new and already-valid documents
+  validationAction: "error"      // or "warn": log and accept
+})
+```
+
+Add it to an existing collection with `db.runCommand({ collMod: "members", validator: … })`. Validation is the document world's `NOT NULL` and `CHECK` (**SQL 10**). The playground doesn't enforce validators; run this on a real server.
+
+<Callout kind="warn" title="The mistake everyone makes once">
+Modelling MongoDB exactly like SQL tables, one collection per table with ids everywhere, gives you joins without the tools that make joins cheap. Modelling everything as one giant document gives you 16 MB limits and slow writes. Start from the five or six queries your app runs most, and shape documents to answer them.
+</Callout>
+
+## Try it
+
+The playground builds a second design, `members_embed`, where each member holds an array of their loans. Compare the two ways to answer "Nusrat's loans".
+
+<Mongo title="Two designs, one question" setup={EMBED} code={`print("referenced:", db.loans.find({ "member.id": 3 }).count(), "loans, from the loans collection");
+db.members_embed.findOne({ _id: 3 }, { name: 1, loans: 1 })`} />
+
+The embedded design answers with one document. But adding a loan now means growing a member document forever, and "all loans out today" must dig through every member.
+
+## Challenges
+
+<MongoCh setup={EMBED} ask="In the embedded design, find the members who have ever borrowed book 7. Return name only, without _id." sol={`db.members_embed.find({ "loans.book.id": 7 }, { name: 1, _id: 0 })`} start={`db.members_embed.find({}, { name: 1, _id: 0 })`} />
+
+<MongoCh ask="Book 3's title is now 'Cien años de soledad'. Loans keep a copy of the title (an extended reference), so update every copy. The check lists the distinct titles stored for book 3's loans." sol={`db.loans.updateMany({ "book.id": 3 }, { $set: { "book.title": "Cien años de soledad" } })`} check={`db.loans.distinct("book.title", { "book.id": 3 })`} start={`db.loans.updateOne({ "book.id": 3 }, { $set: { "book.title": "Cien años de soledad" } })`} />
+
+<MongoCh setup={EMBED} ask="Use the embedded design to count each member's loans: return { name, loans } with loans as the size of the array, most loans first, ties by name, without _id." sol={`db.members_embed.aggregate([
+  { $project: { _id: 0, name: 1, loans: { $size: "$loans" } } },
+  { $sort: { loans: -1, name: 1 } }
+])`} ordered start={`db.members_embed.find({}, { _id: 0, name: 1 })`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["A member's postal address: embed or reference?", ["Reference", "Embed: it's small, read with the member and has no life of its own", "Its own database", "Store it as a string in loans"], 1, "One-to-few data read with the parent is the classic embed."],
+  ["Why not embed every loan a member ever makes inside the member?", ["Arrays can't hold objects", "The array grows without limit toward the 16 MB document limit and slows every write", "Loans have no _id", "It's slower to read one member"], 1, "One-to-squillions always references from the child."],
+  ["What is an extended reference?", ["A reference with an index", "A reference plus copies of a few fields you display", "A reference to another database", "A $lookup"], 1, "It saves a lookup on the common screen; the cost is updating the copies if they change."],
+  ["You store sensor readings as one document per sensor per day, with an array of readings. Which pattern is that?", ["Outlier", "Bucket", "Subset", "Polymorphic"], 1, "Bucketing cuts the number of documents and index entries for time series."],
+  ["What does validationAction: 'warn' do with an invalid document?", ["Rejects it", "Accepts it and writes a warning to the log", "Deletes it", "Fixes it"], 1, "Useful while you clean up old data before switching to 'error'."],
+]} />
+
+## Exercises
+
+### 1. Model a blog
+
+Posts, comments and authors. A post page shows the post, its author's name and photo, and the newest 20 comments; posts get up to thousands of comments. Sketch the documents.
+
+<details>
+<summary>Show the answer</summary>
+
+```js
+// posts: extended reference to the author, subset of comments
+{ _id, title, body, author: { id, name, photo }, commentCount: 1342,
+  recentComments: [ { by, text, at }, … 20 … ] }
+// comments: all of them, referenced from the child
+{ _id, post_id, by, text, at }
+// authors
+{ _id, name, photo, bio }
+```
+
+Subset plus computed (`commentCount`) serves the page in one read; the full list lives in `comments`.
+
+</details>
+
+### 2. What changes when a name changes?
+
+In the playground design, a member changes their name. Which documents need updating, and with what?
+
+<details>
+<summary>Show the answer</summary>
+
+The member document, and every loan's copy: `db.loans.updateMany({ "member.id": 3 }, { $set: { "member.name": "Nusrat J. Rahman" } })`. If old loans should show the name used at the time, leave them; the copy then works as a historical record. Decide which you mean.
+
+</details>
+
+### 3. Validation rule
+
+Write a `$jsonSchema` that requires every loan to have `book.id`, `member.id` (both integers) and `loaned` (a date).
+
+<details>
+<summary>Show the answer</summary>
+
+```js
+{ $jsonSchema: {
+  bsonType: "object",
+  required: ["book", "member", "loaned"],
+  properties: {
+    book:   { bsonType: "object", required: ["id"], properties: { id: { bsonType: "int" } } },
+    member: { bsonType: "object", required: ["id"], properties: { id: { bsonType: "int" } } },
+    loaned: { bsonType: "date" }
+  } } }
+```
+
+</details>
+
+## Build: the same library modelled three ways, with the trade-offs
+
+Model the library three ways in your own MongoDB: (1) like SQL, one collection per table with ids; (2) heavily embedded, loans inside members; (3) the playground's mix with extended references. For each, write the queries for five screens (book page, member page, loans out today, most borrowed books, add a loan) and note which design makes each easy or hard.

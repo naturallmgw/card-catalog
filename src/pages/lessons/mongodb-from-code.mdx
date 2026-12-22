@@ -1,0 +1,242 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "MongoDB from code"
+track: m
+module: m12
+meta: "about 55 minutes · the Node and Python drivers, Mongoose schemas, change streams, Atlas Search and vector search · handler functions in the shell · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Real apps talk to MongoDB through a driver. Learn the official Node and Python drivers, why you create one client and reuse it, how Mongoose adds schemas and validation on top, how change streams let your app react to changes as they happen, and what Atlas Search and vector search add. Then build a small library API."
+---
+import Fig from '../../components/Fig.astro';
+import Mongo from '../../components/Mongo.astro';
+import MongoCh from '../../components/MongoCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="m12-driver" wide caption="Your app calls the driver; the driver keeps a pool of connections, turns objects into BSON, follows the replica set's primary and retries a failed write once. A change stream pushes events back to the app." />
+
+Three ideas carry this lesson:
+
+1. **One client per app, created at start-up.** The driver pools connections; creating a client per request exhausts the server.
+2. **The shell's methods are the driver's methods**, with `await` in Node and plain calls in Python.
+3. **Validate at the edge.** Mongoose or your own code checks input before it reaches the database, and schema validation (**MongoDB 5**) backs it up.
+
+## Node: the official driver
+
+```js
+// npm install mongodb
+import { MongoClient } from "mongodb";
+
+const client = new MongoClient(process.env.MONGODB_URI);   // e.g. mongodb+srv://… from Atlas
+await client.connect();                                      // once, at start-up
+const db = client.db("library");
+
+export async function booksByGenre(genre, page = 1) {
+  return db.collection("books")
+    .find({ genre }, { projection: { title: 1, year: 1 } })
+    .sort({ title: 1 }).skip((page - 1) * 20).limit(20)
+    .toArray();
+}
+
+export async function lend(bookId, memberId) {
+  const r = await db.collection("books").updateOne(
+    { _id: bookId, copies: { $gt: 0 } }, { $inc: { copies: -1 } });
+  if (r.matchedCount === 0) throw new Error("No copy available");
+  await db.collection("loans").insertOne({ book_id: bookId, member_id: memberId, loaned: new Date(), returned: null });
+}
+```
+
+Keep the connection string in an environment variable, never in code (**Practice 2**). Use `ObjectId` from the package to turn a string id from a URL into an id: `new ObjectId(req.params.id)`.
+
+## Python: PyMongo
+
+```python
+# pip install pymongo
+import os
+from datetime import datetime, timezone
+from pymongo import MongoClient
+
+client = MongoClient(os.environ["MONGODB_URI"])
+db = client.library
+
+def books_by_genre(genre, page=1):
+    return list(db.books.find({"genre": genre}, {"title": 1, "year": 1})
+                .sort("title", 1).skip((page - 1) * 20).limit(20))
+
+def lend(book_id, member_id):
+    r = db.books.update_one({"_id": book_id, "copies": {"$gt": 0}}, {"$inc": {"copies": -1}})
+    if r.matched_count == 0:
+        raise ValueError("No copy available")
+    db.loans.insert_one({"book_id": book_id, "member_id": member_id,
+                         "loaned": datetime.now(timezone.utc), "returned": None})
+```
+
+Method names use snake_case (`insert_one`, `update_many`). For async Python, PyMongo now has `AsyncMongoClient`.
+
+## Mongoose: schemas for Node
+
+```js
+import mongoose from "mongoose";
+await mongoose.connect(process.env.MONGODB_URI);
+
+const bookSchema = new mongoose.Schema({
+  title:  { type: String, required: true, trim: true },
+  year:   { type: Number, min: 0, max: 2100 },
+  genre:  { type: String, enum: ["Fiction", "Poetry", "Fantasy", "Science fiction", "Romance"] },
+  copies: { type: Number, default: 1, min: 0 },
+  author: { name: String, country: String },
+  tags:   [String],
+}, { timestamps: true });                 // adds createdAt and updatedAt
+
+const Book = mongoose.model("Book", bookSchema);
+await Book.create({ title: "Dune", year: 1965, genre: "Science fiction" });
+const sf = await Book.find({ genre: "Science fiction" }).sort("title").lean();
+```
+
+Mongoose validates in your app before saving, adds defaults, middleware (`pre("save")`) and `populate()` for references. `populate` runs extra queries, so watch for N+1 (**Design 8**). `.lean()` returns plain objects, which is faster when you only read.
+
+## Change streams
+
+```js
+const stream = db.collection("loans").watch([ { $match: { operationType: "insert" } } ]);
+for await (const change of stream) {
+  console.log("new loan", change.fullDocument);
+  // update a dashboard, send a notification, refresh a cache …
+}
+```
+
+Change streams read the oplog (**MongoDB 10**), so they need a replica set. Each event carries a **resume token**; store it and pass `resumeAfter` after a restart to continue without missing events.
+
+## Atlas Search and vector search
+
+On Atlas, a search index (built on Apache Lucene) adds relevance-ranked full-text search with typo tolerance, autocomplete and facets, through a `$search` stage:
+
+```js
+db.books.aggregate([
+  { $search: { index: "default", text: { query: "wizzard", path: ["title", "summary"], fuzzy: {} } } },
+  { $limit: 10 }, { $project: { title: 1, score: { $meta: "searchScore" } } }
+])
+```
+
+`$vectorSearch` finds documents whose embedding vectors are nearest to a query vector, for semantic "find books like this" search and AI retrieval (**Beyond 7**). Both are Atlas features (and in recent Community builds via `mongot`), not the plain `mongod`.
+
+<Callout kind="warn" title="Common driver mistakes">
+A new <code>MongoClient</code> per request (connection storms), forgetting <code>await</code> (the query never finishes before the response), string ids compared with ObjectIds (finds nothing), and building filters straight from request JSON, which lets a user send <code>{'{'} "$ne": null {'}'}</code> as a password (<strong>Practice 2</strong>).
+</Callout>
+
+## Try it
+
+The shell is JavaScript, so you can write handler functions the way an API would and call them. Run it, then call `lend(2, 6)` twice.
+
+<Mongo title="Handlers in the shell" code={`function lend(bookId, memberId) {
+  const r = db.books.updateOne({ _id: bookId, copies: { $gt: 0 } }, { $inc: { copies: -1 } });
+  if (r.matchedCount === 0) return { ok: false, error: "No copy available" };
+  const l = db.loans.insertOne({ book: { id: bookId }, member: { id: memberId }, loaned: new Date(), returned: null });
+  return { ok: true, loanId: l.insertedId };
+};
+print(JSON.stringify(lend(7, 6)));
+db.loans.find({ "member.id": 6 }, { _id: 1, "book.id": 1 })`} />
+
+## Challenges
+
+<MongoCh ask="Write a function page(n) that returns page n of books sorted by title, 5 per page, with only title (no _id), and return page(2)." sol={`function page(n) {
+  return db.books.find({}, { title: 1, _id: 0 }).sort({ title: 1 }).skip((n - 1) * 5).limit(5).toArray();
+};
+page(2)`} ordered start={`function page(n) {
+  return db.books.find({}, { title: 1, _id: 0 }).sort({ title: 1 }).limit(5).toArray();
+};
+page(2)`} />
+
+<MongoCh ask="Write returnBook(loanId) that sets returned to ISODate('2026-12-22') only if the loan is still out, and gives the book's copy back with $inc. Call returnBook(9) twice (a double click). The check reads loan 9's returned and book 7's copies." sol={`function returnBook(loanId) {
+  const loan = db.loans.findOne({ _id: loanId, returned: null });
+  if (!loan) return false;
+  const r = db.loans.updateOne({ _id: loanId, returned: null }, { $set: { returned: ISODate("2026-12-22") } });
+  if (r.modifiedCount === 1) db.books.updateOne({ _id: loan.book.id }, { $inc: { copies: 1 } });
+  return r.modifiedCount === 1;
+};
+returnBook(9);
+returnBook(9)`} check={`[ db.loans.findOne({ _id: 9 }, { returned: 1 }), db.books.findOne({ _id: 7 }, { copies: 1 }) ]`} start={`function returnBook(loanId) {
+  const loan = db.loans.findOne({ _id: loanId });
+  db.loans.updateOne({ _id: loanId }, { $set: { returned: ISODate("2026-12-22") } });
+  db.books.updateOne({ _id: loan.book.id }, { $inc: { copies: 1 } });
+};
+returnBook(9);
+returnBook(9)`} />
+
+<MongoCh ask="Guard against operator injection: write findMember(name) that returns the member with that name only when name is a string (otherwise null), then call it with the attack value { $ne: null }. The last line wraps the result as { found } so you can see it." sol={`function findMember(name) {
+  if (typeof name !== "string") return null;
+  return db.members.findOne({ name });
+};
+({ found: findMember({ $ne: null }) })`} start={`function findMember(name) {
+  return db.members.findOne({ name });
+};
+({ found: findMember({ $ne: null }) })`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Where should a Node app create its MongoClient?", ["In every request handler", "Once at start-up, reused for all requests", "In every function that queries", "Only in tests"], 1, "The client holds a connection pool; one per request floods the server with connections."],
+  ["A route does find({ _id: req.params.id }) and never finds anything. Likely cause?", ["The index is missing", "The id is a string but _id is an ObjectId; convert it with new ObjectId(id)", "The collection is empty", "The driver is old"], 1, "BSON types must match: a string never equals an ObjectId."],
+  ["What does Mongoose's populate() do?", ["Fills defaults", "Replaces a reference with the referenced document, using extra queries", "Creates indexes", "Validates input"], 1, "Convenient, but it can turn into N+1 queries."],
+  ["Why store a change stream's resume token?", ["For security", "So after a restart the app can continue from where it stopped without missing events", "To sort events", "It's required to start"], 1, "resumeAfter picks up from that point, as long as it's still in the oplog."],
+  ["A login does findOne({ name: body.name, password: body.password }) with JSON input. What's the danger?", ["None", "A user can send { $ne: null } as the password and match any account", "Passwords are too long", "It's slow"], 1, "Check input types, and never store or compare plain passwords: store a hash."],
+]} />
+
+## Exercises
+
+### 1. Translate to Python
+
+Rewrite `booksByGenre` above with PyMongo, returning only titles as a list of strings.
+
+<details>
+<summary>Show the answer</summary>
+
+```python
+def books_by_genre(genre, page=1):
+    cur = (db.books.find({"genre": genre}, {"title": 1, "_id": 0})
+           .sort("title", 1).skip((page - 1) * 20).limit(20))
+    return [b["title"] for b in cur]
+```
+
+</details>
+
+### 2. Find the bug
+
+```js
+app.get("/books", async (req, res) => {
+  const client = new MongoClient(uri);
+  await client.connect();
+  res.json(await client.db("library").collection("books").find().toArray());
+});
+```
+
+<details>
+<summary>Show the answer</summary>
+
+A new client per request, never closed: connections pile up until the server refuses more. Create the client once outside the handler. Also, `find()` with no limit returns the whole collection; add paging.
+
+</details>
+
+### 3. Cache invalidation with a change stream
+
+Sketch how a change stream on `books` keeps an in-memory cache of book titles fresh.
+
+<details>
+<summary>Show the answer</summary>
+
+```js
+const cache = new Map((await books.find({}, { projection: { title: 1 } }).toArray()).map(b => [b._id, b.title]));
+for await (const ev of books.watch([], { fullDocument: "updateLookup" })) {
+  if (ev.operationType === "delete") cache.delete(ev.documentKey._id);
+  else if (ev.fullDocument) cache.set(ev.documentKey._id, ev.fullDocument.title);
+}
+```
+
+Store the resume token so a restart doesn't miss changes, or rebuild the cache on start-up.
+
+</details>
+
+## Build: a small API for the library backed by MongoDB
+
+With Node and Express (or Python and FastAPI), build endpoints for: list books by genre with paging, get one book, lend a book (atomic copies check), return a book, and loans out now. Create one client at start-up, read the connection string from an environment variable, validate input types, and add a change stream that logs every new loan.

@@ -445,3 +445,4 @@ footer.site p { margin: .3em 0; font-size: 15px; }
 .prose .sec-tag { display: inline-block; font: 700 12px/1 'Courier Prime', monospace; letter-spacing: .14em; text-transform: uppercase; color: var(--tc); border: 1.5px solid var(--tc); border-radius: 3px; padding: 5px 7px 3px; margin-right: 4px; vertical-align: middle; transform: translateY(-3px); }
 .prose ol > li, .prose ul > li { margin: .25em 0; }
 .lfoot { flex-wrap: wrap; }
+.pg-out .msg.note-fresh { font-size: 12.5px; color: var(--mute); border-bottom: 1px dashed var(--line); padding-bottom: 10px; }

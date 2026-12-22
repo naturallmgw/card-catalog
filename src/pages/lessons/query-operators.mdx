@@ -1,0 +1,200 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Query operators"
+track: m
+module: m3
+meta: "about 50 minutes · comparison, logical, element and array operators, $regex, dot notation, projection · live shell · 3 challenges · 5-question quiz · 3 exercises"
+lede: "A filter can say much more than 'field equals value'. Learn the comparison operators, $and, $or and $not, $exists and $type for fields that may be missing, $regex, dot notation for nested fields, and the array operators $all, $size and $elemMatch, with the SQL each one replaces."
+---
+import Fig from '../../components/Fig.astro';
+import Mongo from '../../components/Mongo.astro';
+import MongoCh from '../../components/MongoCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const REVIEWS = `db.books.updateOne({ _id: 3 }, { $set: { reviews: [ { by: "Ayesha", stars: 5 }, { by: "Rafi", stars: 3 } ] } });
+db.books.updateOne({ _id: 7 }, { $set: { reviews: [ { by: "Maya", stars: 4 }, { by: "Tanvir", stars: 5 } ] } });
+db.books.updateOne({ _id: 12 }, { $set: { reviews: [ { by: "Nusrat", stars: 2 }, { by: "Sam", stars: 5 } ] } });
+db.books.updateOne({ _id: 15 }, { $set: { reviews: [ { by: "Rafi", stars: 4 } ] } })`;
+
+## The picture
+
+<Fig name="m3-query" wide caption="A find call is a filter and an optional projection. Each field in the filter is a condition, and all conditions are combined with AND." />
+
+Three ideas carry this lesson:
+
+1. **Operators start with `$`** and go inside a field's value: `{ year: { $gt: 1960 } }`.
+2. **Dot notation reaches inside** embedded documents and arrays: `"author.country"`.
+3. **An array field matches if any element matches.** `$elemMatch` makes several conditions apply to the same element.
+
+## Comparison
+
+| Operator | Means | Example |
+|---|---|---|
+| `$eq`, `$ne` | equal, not equal | `{ genre: { $ne: "Fiction" } }` |
+| `$gt`, `$gte`, `$lt`, `$lte` | greater, less | `{ year: { $gte: 1960, $lt: 1980 } }` |
+| `$in`, `$nin` | in a list, not in it | `{ "author.country": { $in: ["Bangladesh", "India"] } }` |
+
+`{ genre: "Poetry" }` is shorthand for `{ genre: { $eq: "Poetry" } }`. Two operators on one field make a range.
+
+## Logical
+
+```js
+// AND is the default: list conditions side by side
+db.books.find({ genre: "Fiction", copies: { $gte: 2 } })
+
+// OR needs $or with an array of filters
+db.books.find({ $or: [ { genre: "Poetry" }, { copies: { $gte: 3 } } ] })
+
+// $not negates an operator expression; $nor is "none of these"
+db.books.find({ year: { $not: { $gte: 1900 } } })     // also matches books with no year
+```
+
+Use explicit `$and` only when you need two conditions on the same field that can't share one object, such as two `$or` groups.
+
+## Missing fields: $exists and $type
+
+Documents in one collection can have different fields, and missing is not the same as `null`:
+
+```js
+db.loans.find({ returned: null })                  // null OR the field is missing
+db.loans.find({ returned: { $exists: false } })    // only missing
+db.books.find({ author: { $type: "null" } })       // only explicitly null
+db.books.find({ year: { $type: "int" } })          // stored as an integer
+```
+
+`{ field: null }` matching missing fields too is a common surprise. It's the document world's version of SQL's NULL troubles (**SQL 2**).
+
+## $regex
+
+```js
+db.books.find({ title: { $regex: "^the", $options: "i" } })   // starts with "the", any case
+db.books.find({ title: /dark/i })                              // shorthand
+```
+
+A regex anchored with `^` and case-sensitive can use an index; anything else scans. For real text search use a text index or Atlas Search (**MongoDB 12**).
+
+## Nested fields
+
+```js
+db.books.find({ "author.country": "USA" })        // dot notation into an embedded document
+db.books.find({ author: { name: "Jane Austen", country: "UK", born: 1775 } })  // exact whole-object match
+```
+
+The second form matches only if the embedded document is exactly equal, with the same fields in the same order. Dot notation is almost always what you want. Field paths with dots must be in quotes.
+
+## Arrays
+
+```js
+db.books.find({ tags: "classic" })                         // the array contains "classic"
+db.books.find({ tags: { $all: ["classic", "romance"] } })  // contains both, any order
+db.books.find({ tags: { $size: 3 } })                      // exactly 3 elements
+db.books.find({ "tags.0": "classic" })                     // first element is "classic"
+```
+
+For arrays of documents, compare:
+
+```js
+// any review is by Rafi, and any (maybe different) review has 5 stars
+db.books.find({ "reviews.by": "Rafi", "reviews.stars": 5 })
+
+// one single review is by Rafi AND has 5 stars
+db.books.find({ reviews: { $elemMatch: { by: "Rafi", stars: 5 } } })
+```
+
+Book 3 has a 5-star review by Ayesha and a 3-star review by Rafi. The first query matches it; the second doesn't. That difference is the whole reason `$elemMatch` exists.
+
+## Projection
+
+```js
+db.books.find({}, { title: 1, "author.name": 1, _id: 0 })   // nested fields too
+db.books.find({}, { reviews: { $slice: 1 } })               // only the first review
+db.books.find({ "reviews.stars": 5 }, { title: 1, "reviews.$": 1 })  // the matching review
+```
+
+## The same filters in SQL
+
+| MongoDB | SQL |
+|---|---|
+| `{ year: { $gte: 1960, $lt: 1980 } }` | `WHERE year >= 1960 AND year < 1980` |
+| `{ $or: [ {a: 1}, {b: 2} ] }` | `WHERE a = 1 OR b = 2` |
+| `{ country: { $in: [...] } }` | `WHERE country IN (...)` |
+| `{ returned: { $exists: false } }` | no direct equivalent (columns always exist) |
+| `{ tags: "classic" }` | `WHERE EXISTS (SELECT 1 FROM book_tags …)` |
+
+## Try it
+
+The playground adds a `reviews` array to four books. Run both queries and compare.
+
+<Mongo title="Arrays of documents" setup={REVIEWS} code={`print("dot notation:", db.books.find({ "reviews.by": "Rafi", "reviews.stars": { $gte: 4 } }, { title: 1 }).map(b => b.title).join(", "));
+db.books.find({ reviews: { $elemMatch: { by: "Rafi", stars: { $gte: 4 } } } }, { title: 1 })`} />
+
+## Challenges
+
+<MongoCh ask="Books published from 1960 up to but not including 1980, by authors from the USA. Return title and year only, without _id." sol={`db.books.find({ year: { $gte: 1960, $lt: 1980 }, "author.country": "USA" }, { title: 1, year: 1, _id: 0 })`} start={`db.books.find({ year: { $gte: 1960 } }, { title: 1, year: 1, _id: 0 })`} />
+
+<MongoCh ask="Books tagged both 'classic' and 'prize-winner', or in the Poetry genre. Return titles only, without _id." sol={`db.books.find({ $or: [ { tags: { $all: ["classic", "prize-winner"] } }, { genre: "Poetry" } ] }, { title: 1, _id: 0 })`} start={`db.books.find({ tags: "classic" }, { title: 1, _id: 0 })`} />
+
+<MongoCh setup={REVIEWS} ask="Books that have a single review with 5 stars by Sam (both conditions on the same review). Return titles only, without _id." sol={`db.books.find({ reviews: { $elemMatch: { by: "Sam", stars: 5 } } }, { title: 1, _id: 0 })`} start={`db.books.find({ "reviews.stars": 5 }, { title: 1, _id: 0 })`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Which filter finds books from 1960 to 1979?", ["{ year: 1960-1979 }", "{ year: { $gte: 1960, $lt: 1980 } }", "{ $range: [1960, 1980] }", "{ year: { $in: 1960 } }"], 1, "Two comparison operators on one field form a range."],
+  ["What does { returned: null } match?", ["Only documents where returned is null", "Documents where returned is null or missing", "Nothing", "Only missing fields"], 1, "Use $exists or $type when you need to tell missing apart from null."],
+  ["Book 3 has reviews [{by:'Ayesha', stars:5}, {by:'Rafi', stars:3}]. Does { 'reviews.by': 'Rafi', 'reviews.stars': 5 } match it?", ["No", "Yes: each condition may be met by a different element", "Only with $all", "It's an error"], 1, "Use $elemMatch to require both on one element."],
+  ["How do you write 'genre is Poetry OR copies is at least 3'?", ["{ genre: 'Poetry', copies: { $gte: 3 } }", "{ $or: [ { genre: 'Poetry' }, { copies: { $gte: 3 } } ] }", "{ genre: { $or: ['Poetry', 3] } }", "{ $and: [...] }"], 1, "Side-by-side conditions mean AND; OR needs $or with an array of filters."],
+  ["Why must 'author.country' be in quotes?", ["Style only", "A JavaScript object key with a dot must be quoted", "MongoDB requires all keys quoted", "To make it case-insensitive"], 1, "Unquoted keys can't contain dots in JavaScript."],
+]} />
+
+## Exercises
+
+### 1. Translate to MongoDB
+
+`SELECT title FROM books WHERE genre <> 'Fiction' AND (copies >= 2 OR year < 1900);`
+
+<details>
+<summary>Show the answer</summary>
+
+```js
+db.books.find(
+  { genre: { $ne: "Fiction" }, $or: [ { copies: { $gte: 2 } }, { year: { $lt: 1900 } } ] },
+  { title: 1, _id: 0 })
+```
+
+</details>
+
+### 2. Missing or null?
+
+Some member documents have no `phone` field and some have `phone: null` (they asked not to be called). Write a filter for each group.
+
+<details>
+<summary>Show the answer</summary>
+
+```js
+db.members.find({ phone: { $exists: false } })   // never asked
+db.members.find({ phone: { $type: "null" } })    // asked not to be called
+```
+
+`{ phone: null }` would return both groups together.
+
+</details>
+
+### 3. Pick the operator
+
+Find books whose tags contain "magic" but whose author isn't from the USA, including books with no author at all.
+
+<details>
+<summary>Show the answer</summary>
+
+```js
+db.books.find({ tags: "magic", "author.country": { $ne: "USA" } })
+```
+
+`$ne` also matches documents where the field is missing, so Beowulf, with `author: null`, would be included if it were tagged "magic".
+
+</details>
+
+## Build: twenty questions about the library answered with find
+
+Write twenty questions a librarian might ask (books by Bangladeshi authors, loans still out from before November, members who joined in 2025, books with more than two tags, …) and answer each with one `find` call on your own database. For five of them, write the SQL equivalent beside it.

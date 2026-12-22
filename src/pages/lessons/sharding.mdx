@@ -1,0 +1,148 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Sharding"
+track: m
+module: m11
+meta: "about 55 minutes · shard keys, chunks and the balancer, ranged versus hashed sharding, hot spots, targeted versus scatter-gather queries · routing simulated in the shell · 3 challenges · 5-question quiz · 3 exercises"
+lede: "When one replica set can't hold the data or take the writes, MongoDB splits a collection across several, called shards. Everything then depends on one decision: the shard key. Learn how chunks and the router work, ranged versus hashed keys, why a timestamp key creates a hot spot, and how to tell a query that hits one shard from one that hits them all."
+---
+import Fig from '../../components/Fig.astro';
+import Mongo from '../../components/Mongo.astro';
+import MongoCh from '../../components/MongoCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const SHARDS = `db.chunks.insertMany([
+  { _id: 1, min: 0,    max: 2000, shard: "A" },
+  { _id: 2, min: 2000, max: 4000, shard: "B" },
+  { _id: 3, min: 4000, max: 1e9,  shard: "C" }
+]);
+db.writes.insertMany(Array.from({ length: 20 }, (_, i) => ({ _id: i + 1, key: 4100 + i * 7 })))`;
+
+## The picture
+
+<Fig name="m11-shard" wide caption="The mongos router sends each query to the shards that can hold matching documents, using the chunk ranges kept on the config servers. A query that includes the shard key goes to one shard; one without it goes to all of them." />
+
+Three ideas carry this lesson:
+
+1. **A sharded collection is split into chunks by ranges of the shard key**, and each chunk lives on one shard.
+2. **The shard key decides everything:** how evenly data and writes spread, and which queries can go to a single shard.
+3. **Shard only when you must.** A well-indexed replica set handles more than most apps ever need.
+
+## The parts
+
+- **Shards:** each is a replica set holding part of the data.
+- **mongos:** the router your app connects to. It looks up where data lives and sends queries there.
+- **Config servers:** a replica set storing the cluster's metadata, including which chunk is on which shard.
+- **Chunks:** contiguous ranges of shard key values. When a chunk grows past a size (128 MB by default), it splits; the **balancer** moves chunks between shards to keep them even.
+
+```js
+sh.enableSharding("library")
+sh.shardCollection("library.loans", { member_id: "hashed" })
+sh.status()
+db.loans.getShardDistribution()
+```
+
+## Ranged versus hashed
+
+**Ranged** sharding keeps nearby key values together: `{ member_id: 1 }` puts members 0 to 1,999 in one chunk. Range queries (`member_id` between 100 and 200) go to one shard. But a key that only grows, such as a timestamp or an ObjectId, sends every new insert to the last chunk: one shard does all the writing (a **hot spot**).
+
+**Hashed** sharding hashes the key first, so consecutive values scatter across shards. Writes spread evenly, but a range query must ask every shard.
+
+## Choosing a shard key
+
+A good shard key has:
+
+- **High cardinality:** many distinct values, so it can be split into many chunks. (`country` with 5 values can never use more than 5 chunks.)
+- **Even frequency:** no single value with a huge share of documents (one celebrity's posts).
+- **Non-monotonic writes:** new documents shouldn't all land at one end.
+- **Query fit:** your most common queries include it, so they're **targeted** to one shard.
+
+Compound keys often get all four: `{ customer_id: 1, order_date: 1 }` groups each customer's orders together and spreads customers across shards.
+
+## Targeted versus scatter-gather
+
+```js
+db.loans.find({ member_id: 3 })            // shard key present → one shard
+db.loans.find({ "book.title": "Beloved" }) // no shard key → every shard, results merged
+```
+
+Scatter-gather queries get slower as you add shards, the opposite of what you sharded for. Check with `explain()`: the `SHARD_MERGE` stage and the list of shards show how many were asked.
+
+<Callout kind="note" title="Changing your mind">
+Since MongoDB 5.0 you can reshard a collection to a new key (<code>reshardCollection</code>) and refine a key by adding fields, but resharding copies the whole collection and takes time. Choose carefully the first time.
+</Callout>
+
+## Try it
+
+The playground imitates a router. `chunks` lists three ranged chunks on shards A, B and C; `writes` holds the keys of 20 new documents whose key grows with time. Run it to see where they all go.
+
+<Mongo title="Where do the writes land?" setup={SHARDS} code={`db.writes.aggregate([
+  { $bucket: { groupBy: "$key", boundaries: [0, 2000, 4000, 1e9], output: { writes: { $sum: 1 } } } }
+])`} />
+
+Every write falls in the last range (the bucket starting at 4000), so shard C takes all 20: a hot spot.
+
+## Challenges
+
+<MongoCh setup={SHARDS} ask="Route a query: which shard holds shard key 2500? Find the chunk whose min is at most 2500 and whose max is greater than 2500, returning only shard (no _id)." sol={`db.chunks.find({ min: { $lte: 2500 }, max: { $gt: 2500 } }, { shard: 1, _id: 0 })`} start={`db.chunks.find({}, { shard: 1, _id: 0 })`} />
+
+<MongoCh setup={SHARDS} ask="Imitate hashed sharding over 3 shards: group the writes by { $mod: ['$key', 3] } and count them, sorted by _id. The spread is far more even than the ranged version." sol={`db.writes.aggregate([
+  { $group: { _id: { $mod: ["$key", 3] }, writes: { $sum: 1 } } },
+  { $sort: { _id: 1 } }
+])`} ordered start={`db.writes.aggregate([
+  { $group: { _id: "$key", writes: { $sum: 1 } } },
+  { $sort: { _id: 1 } }
+])`} />
+
+<MongoCh setup={SHARDS} ask="Shard C is overloaded. Split its chunk at 4100: change chunk 3's min to 4100 and give the range 4000 to 4100 to a new chunk { _id: 4, min: 4000, max: 4100, shard: 'C' }, then move chunk 3 to shard 'B'. The check lists the chunks by min." sol={`db.chunks.updateOne({ _id: 3 }, { $set: { min: 4100, shard: "B" } });
+db.chunks.insertOne({ _id: 4, min: 4000, max: 4100, shard: "C" })`} check={`db.chunks.find({}, { _id: 0 }).sort({ min: 1 })`} start={`db.chunks.updateOne({ _id: 3 }, { $set: { shard: "B" } })`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What does mongos do?", ["Stores data", "Routes each query to the shards that can hold matching data", "Runs elections", "Backs up the cluster"], 1, "Apps connect to mongos, never directly to shards."],
+  ["Why is a timestamp a poor ranged shard key for an insert-heavy collection?", ["Timestamps can't be indexed", "Every new insert lands in the last chunk, so one shard takes all writes", "It has low cardinality", "Timestamps aren't unique"], 1, "Monotonically increasing keys create a hot spot; hash them or use a compound key."],
+  ["A collection is sharded on { member_id: 'hashed' }. Which query is targeted to one shard?", ["find({ member_id: { $gt: 100 } })", "find({ member_id: 42 })", "find({ city: 'Dhaka' })", "find().sort({ member_id: 1 })"], 1, "Equality on a hashed key maps to one shard; ranges must ask all shards."],
+  ["Why can't country (5 values) be a good shard key on its own?", ["It's text", "Low cardinality: it can never be split into more than 5 chunks", "Countries change", "It's not unique"], 1, "Chunks are ranges of key values; one value can't be split further."],
+  ["What does the balancer do?", ["Balances read load across secondaries", "Moves chunks between shards to keep them even", "Picks the shard key", "Merges query results"], 1, "Chunk splits and migrations keep data spread as it grows."],
+]} />
+
+## Exercises
+
+### 1. Pick a shard key: chat messages
+
+Messages: `{ conversation_id, sent_at, from, text }`. The app mostly loads the latest 50 messages of one conversation.
+
+<details>
+<summary>Show the answer</summary>
+
+`{ conversation_id: 1, sent_at: 1 }`. Loading a conversation is targeted to one shard and reads in time order; conversations spread across shards; no single growing value takes all writes. A busy group chat could still be hot; that's the outlier case.
+
+</details>
+
+### 2. Pick a shard key: IoT readings
+
+Millions of devices each send a reading per minute. Queries ask for one device's readings over a time range.
+
+<details>
+<summary>Show the answer</summary>
+
+`{ device_id: 1, ts: 1 }`. A query for one device names `device_id`, so it goes to one shard and reads in time order; with millions of devices, writes spread across many chunks. `{ device_id: "hashed" }` also targets one-device queries and spreads writes even more evenly, but a device's readings are no longer stored in time order within the shard key. Consider time-series collections too (**Beyond 6**).
+
+</details>
+
+### 3. Scatter-gather
+
+After sharding orders on `{ customer_id: 1 }`, the admin page's query `find({ status: "pending" }).sort({ created: -1 })` got slower. Why, and what can you do?
+
+<details>
+<summary>Show the answer</summary>
+
+It has no shard key, so every shard runs it and mongos merges and re-sorts the results. Add an index on `{ status: 1, created: -1 }` on every shard so each part is fast; if it's frequent and critical, keep a small separate collection of pending orders, or accept the scatter for an admin page.
+
+</details>
+
+## Build: pick shard keys for three apps and defend each choice
+
+For an online shop's orders, a social network's posts, and a ride-hailing app's trip locations, write the three or four most common queries, propose a shard key for each collection, and say for each query whether it's targeted or scatter-gather. Then, if you want to see a real cluster, follow MongoDB's documentation to start one in Docker (a config server replica set, two one-member shard replica sets and a mongos), shard a collection, insert 100,000 documents and read `sh.status()` and `getShardDistribution()`.

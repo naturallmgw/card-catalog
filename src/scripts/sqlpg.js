@@ -74,12 +74,22 @@ $$('.sqlpg').forEach(async (el) => {
       return `<button type="button" data-t="${esc(t)}"><b>${esc(t)}</b>${esc(cols.join(', '))}</button>`;
     }).join('') : '';
   };
-  const go = () => { render(out, run(db, ta.value)); schema(); };
+  // A script that changes the database clashes with itself when run twice ("table already exists",
+  // a second UPDATE). Running the same writing script again starts it from fresh data instead.
+  const writes = (q) => /\b(CREATE|DROP|ALTER|INSERT|UPDATE|DELETE|REPLACE)\b/i.test(q.replace(/'[^']*'/g, '').replace(/--[^\n]*/g, ''));
+  let lastWrite = null;
+  const go = async () => {
+    const q = ta.value; let fresh = false;
+    if (q === lastWrite) { db.close(); db = await newDb(opts); fresh = true; }
+    render(out, run(db, q)); schema();
+    lastWrite = writes(q) ? q : null;
+    if (fresh) out.insertAdjacentHTML('afterbegin', '<p class="msg note-fresh">Ran on fresh data, because this script changes the database and running it twice would clash with itself.</p>');
+  };
   schema();
   go();
   $('.run', el).onclick = go;
   $('.rq', el).onclick = () => { ta.value = start; ta.focus(); };
-  $('.rd', el).onclick = async () => { db.close(); db = await newDb(opts); schema(); out.innerHTML = `<p class="msg"><span class="ok">Data reset</span> to ${opts.blank ? 'an empty database' : 'the original data'}.</p>`; };
+  $('.rd', el).onclick = async () => { db.close(); db = await newDb(opts); lastWrite = null; schema(); out.innerHTML = `<p class="msg"><span class="ok">Data reset</span> to ${opts.blank ? 'an empty database' : 'the original data'}.</p>`; };
   $('.schema', el).addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; ta.value = `SELECT * FROM ${b.dataset.t};`; go(); });
   editorKeys(ta, go);
 });

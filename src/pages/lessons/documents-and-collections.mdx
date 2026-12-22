@@ -1,0 +1,172 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Documents and collections"
+track: m
+module: m1
+meta: "about 40 minutes · MongoDB 7 and 8 · JSON, BSON, _id, mongosh, Compass and Atlas · live shell · 3 challenges · 5-question quiz · 3 exercises"
+lede: "MongoDB stores data as documents: JSON-like objects that can hold nested objects and arrays. Learn what a document, a collection and a database are, what _id and ObjectId do, how BSON differs from JSON, how to connect with mongosh, Compass and a free Atlas cluster, and how the library looks as documents instead of rows."
+---
+import Fig from '../../components/Fig.astro';
+import Mongo from '../../components/Mongo.astro';
+import MongoCh from '../../components/MongoCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="m1-docs" wide caption="On the left, a book in SQL takes a row in books plus two rows in book_tags. On the right, the same book is one MongoDB document with the author and the tags inside it." />
+
+Three ideas carry this lesson:
+
+1. **A document is a self-contained record.** It can hold nested objects and arrays, so data you read together can be stored together.
+2. **A collection is a group of documents**, like a table without a fixed list of columns. A database holds collections.
+3. **Every document has a unique `_id`.** If you don't supply one, MongoDB makes an ObjectId.
+
+## Database, collection, document
+
+| SQL | MongoDB |
+|---|---|
+| database | database |
+| table | collection |
+| row | document |
+| column | field |
+| primary key | `_id` (always present, always unique) |
+| join | embedding, or `$lookup` (**MongoDB 7**) |
+
+A collection doesn't force its documents to have the same fields. That's flexible for development, and it's also how inconsistent data creeps in. Schema validation (**MongoDB 5**) puts rules back when you want them.
+
+## JSON and BSON
+
+You write documents as JSON-like text. MongoDB stores and sends them as **BSON** (binary JSON), which is faster to scan and has more types than JSON:
+
+| BSON type | Why it matters |
+|---|---|
+| `Date` | real dates, not strings; sorted and compared correctly |
+| `ObjectId` | 12-byte id with a timestamp inside |
+| `Int32`, `Int64`, `Double`, `Decimal128` | exact integers and decimals for money |
+| `Binary` | files, hashes, UUIDs |
+| arrays, embedded documents | any depth (a document can be up to 16 MB) |
+
+In mongosh you write these with helpers: `ISODate("2026-12-22")`, `ObjectId()`, `NumberDecimal("19.99")`.
+
+## _id and ObjectId
+
+```js
+db.books.insertOne({ title: "Dune" })
+// { acknowledged: true, insertedId: ObjectId("6767f0a2c1d4e5f6a7b8c9d0") }
+```
+
+An ObjectId is 12 bytes: a 4-byte timestamp, 5 random bytes and a 3-byte counter. So ids made on different machines don't clash, and they roughly sort by creation time (`ObjectId(…).getTimestamp()`). You can use your own `_id` instead, such as an ISBN or an integer, as the library here does.
+
+## Getting a MongoDB to use
+
+- **Atlas free cluster:** sign up at mongodb.com, create an M0 cluster (free, 512 MB), add your IP address and a database user, copy the connection string.
+- **Docker:** `docker run -d -p 27017:27017 --name mongo mongo:8`.
+- **mongosh**, the shell: `mongosh "mongodb://localhost:27017/library"` or the Atlas `mongodb+srv://…` string.
+- **Compass**, the desktop GUI: browse documents, build queries and aggregations, see indexes and explain plans.
+
+First commands in mongosh:
+
+```js
+show dbs                      // databases on the server
+use library                   // switch (created on first write)
+show collections              // collections in this database
+db.books.findOne()            // one document, to see the shape
+db.books.countDocuments()     // how many
+```
+
+## The library as documents
+
+The playground has three collections:
+
+```js
+// db.books
+{ _id: 7, title: "A Wizard of Earthsea", year: 1968, genre: "Fantasy", copies: 2,
+  author: { name: "Ursula K. Le Guin", country: "USA", born: 1929 },
+  tags: ["magic", "young-adult"] }
+
+// db.members
+{ _id: 3, name: "Nusrat Jahan", city: "Dhaka", joined: ISODate("2024-06-20") }
+
+// db.loans: a copy of the fields usually shown, kept inside each loan
+{ _id: 6, book: { id: 3, title: "One Hundred Years of Solitude", genre: "Fiction" },
+  member: { id: 3, name: "Nusrat Jahan", city: "Dhaka" },
+  loaned: ISODate("2026-10-05"), returned: ISODate("2026-10-30"), days: 25 }
+```
+
+The author lives inside each book because you almost always want them together. Loans keep the book's title and the member's name so a loan list needs no join. That copying is a deliberate choice, with trade-offs (**MongoDB 5**).
+
+<Callout kind="note" title="About this playground">
+It runs mongosh-style code in your browser using the Mingo library, not a real server. Queries, updates and aggregations behave like MongoDB's; server features such as transactions, replication and real indexes are explained in their lessons rather than run here.
+</Callout>
+
+## Try it
+
+Run it, then click a collection name above the editor to see every document in it.
+
+<Mongo title="First look" code={`db.getCollectionNames();
+db.books.findOne({ _id: 7 })`} />
+
+## Challenges
+
+<MongoCh ask="Fetch the member whose _id is 5 with findOne." sol={`db.members.findOne({ _id: 5 })`} start={`db.members.findOne()`} />
+
+<MongoCh ask="How many books does the library hold in the Fiction genre? Return the number with countDocuments." sol={`db.books.countDocuments({ genre: "Fiction" })`} start={`db.books.countDocuments()`} />
+
+<MongoCh ask="Create a branches collection by inserting one document: { _id: 'DHK', name: 'Dhaka Central', opened: 1998 }. The check reads the collection." sol={`db.branches.insertOne({ _id: "DHK", name: "Dhaka Central", opened: 1998 })`} check={`db.branches.find()`} start={`db.branches.find()`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What is a MongoDB collection most like in SQL?", ["A database", "A table, without a fixed list of columns", "A column", "An index"], 1, "A collection groups documents; unlike a table, it doesn't require them to share fields."],
+  ["You insert a document without an _id. What happens?", ["An error", "MongoDB adds an ObjectId as _id", "The document has no id", "_id is set to 0"], 1, "Every document has a unique _id; the driver or server generates an ObjectId when you don't give one."],
+  ["Why does MongoDB store BSON rather than plain JSON text?", ["It's human readable", "It's faster to scan and has more types, such as Date, ObjectId and Decimal128", "JSON can't hold arrays", "BSON is encrypted"], 1, "JSON has no date or exact decimal type; BSON does, and it's quicker for the server to walk."],
+  ["What is inside an ObjectId?", ["Only random bytes", "A timestamp, random bytes and a counter", "The collection name", "The user's id"], 1, "The leading timestamp makes ObjectIds roughly sort by creation time."],
+  ["In the playground library, why does each loan hold the book's title?", ["MongoDB requires it", "So a list of loans can be shown without a join", "Titles can't be referenced", "To save space"], 1, "Copying the fields you usually display is a deliberate design choice; the cost is updating copies if the title changes."],
+]} />
+
+## Exercises
+
+### 1. Translate a row
+
+Write member 2 and their first loan (loan 3: Beloved, from 2026-09-03 to 2026-09-20) as MongoDB documents, choosing what to embed.
+
+<details>
+<summary>Show the answer</summary>
+
+One reasonable answer keeps members and loans separate (loans grow without limit) and copies the member's name into each loan:
+
+```js
+{ _id: 2, name: "Tanvir Hasan", city: "Chattogram", joined: ISODate("2024-03-02") }
+{ _id: 3, book: { id: 1, title: "Beloved", genre: "Fiction" },
+  member: { id: 2, name: "Tanvir Hasan", city: "Chattogram" },
+  loaned: ISODate("2026-09-03"), returned: ISODate("2026-09-20") }
+```
+
+</details>
+
+### 2. Dates as strings
+
+A teammate stores `joined: "20/06/2024"`. What goes wrong?
+
+<details>
+<summary>Show the answer</summary>
+
+Strings compare character by character, so `"20/06/2024" > "03/07/2025"` is true: sorting and range queries are wrong, and no date operators work. Store a BSON Date (`ISODate("2024-06-20")`, or `new Date()` from code).
+
+</details>
+
+### 3. Your own _id
+
+When is a natural `_id` (like an ISBN) a good idea, and when is ObjectId better?
+
+<details>
+<summary>Show the answer</summary>
+
+A natural key is good when it's truly unique, never changes and you look documents up by it (an ISBN for editions). ObjectId is better when there's no such value, or the "natural" value can change, like an email address. Changing `_id` means deleting and reinserting the document.
+
+</details>
+
+## Build: the library as a MongoDB database
+
+Start MongoDB (Atlas or Docker), connect with mongosh, and create `books`, `members` and `loans` shaped like the playground's. Insert at least five of each with `insertMany`. Open the database in Compass and look at the schema view, which shows each field's types across documents.

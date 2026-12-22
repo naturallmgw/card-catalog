@@ -1,0 +1,168 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Replica sets"
+track: m
+module: m10
+meta: "about 50 minutes · primary and secondaries, elections, the oplog, failover, reading from secondaries · an oplog you can replay in the shell · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Production MongoDB always runs as a replica set: several servers holding the same data, one taking writes and the others copying it. Learn how the oplog carries changes, how an election picks a new primary in seconds when one fails, what you might see when reading from a secondary, and how to run a three-member set on your own machine."
+---
+import Fig from '../../components/Fig.astro';
+import Mongo from '../../components/Mongo.astro';
+import MongoCh from '../../components/MongoCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const OPLOG = `db.secondary.insertMany(db.members.find().toArray());
+db.oplog.insertMany([
+  { ts: 1, op: "i", ns: "library.members", o: { _id: 7, name: "Joy Das", city: "Dhaka" } },
+  { ts: 2, op: "u", ns: "library.members", o2: { _id: 3 }, o: { $set: { city: "Sylhet" } } },
+  { ts: 3, op: "d", ns: "library.members", o: { _id: 6 } },
+  { ts: 4, op: "u", ns: "library.members", o2: { _id: 7 }, o: { $set: { city: "Khulna" } } }
+]);
+db.nodes.insertMany([
+  { _id: "db1", state: "down",      lastApplied: 4, priority: 2 },
+  { _id: "db4", state: "secondary", lastApplied: 4, priority: 0 },
+  { _id: "db3", state: "secondary", lastApplied: 3, priority: 1 },
+  { _id: "db2", state: "secondary", lastApplied: 4, priority: 1 },
+  { _id: "db5", state: "arbiter",   lastApplied: 0, priority: 0 }
+])`;
+
+## The picture
+
+<Fig name="m10-replica" wide caption="The primary takes every write and records it in its oplog. Secondaries copy the oplog and apply the same changes. If the primary stops answering heartbeats, the others elect a new primary." />
+
+Three ideas carry this lesson:
+
+1. **One primary takes writes; secondaries copy them** by replaying the primary's oplog in order.
+2. **Failover is automatic.** A majority of members elects a new primary, usually within about 10 seconds, and drivers reconnect on their own.
+3. **Secondaries can be behind.** Reading from them is fine for some jobs and surprising for others.
+
+## Members and roles
+
+- **Primary:** the only member that accepts writes.
+- **Secondaries:** keep copies; can serve reads if you ask; can become primary.
+- **Arbiter** (optional, avoid in new setups): votes in elections but holds no data.
+- Special secondaries: `priority: 0` (never becomes primary, for example in a far data centre), `hidden` (invisible to apps, for backups or analytics), `secondaryDelaySecs` (a delayed copy that protects against "oops, I dropped the collection").
+
+Use an **odd number** of voting members, typically 3 or 5, so a majority exists after a failure: 3 members survive 1 failure, 5 survive 2.
+
+## The oplog
+
+The oplog (operations log) is a special capped collection, `local.oplog.rs`, that records every change as an **idempotent** operation: applying it twice gives the same result. An `$inc` on the primary is written as the resulting `$set`, so a secondary that replays it twice doesn't add twice.
+
+```js
+use local
+db.oplog.rs.find().sort({ $natural: -1 }).limit(3)
+// { op: "u", ns: "library.members", o2: { _id: 3 }, o: { $v: 2, diff: { u: { city: "Sylhet" } } }, ts: Timestamp(…) }
+```
+
+The oplog has a fixed size. If a secondary falls further behind than the oplog covers (the *oplog window*), it can't catch up and must copy all the data again (an initial sync). Size the oplog for your longest expected outage.
+
+## Elections and failover
+
+Members send heartbeats every 2 seconds. If the primary misses them for 10 seconds (`electionTimeoutMillis`), an eligible secondary calls an election. It wins with votes from a majority of voting members, and members only vote for a candidate whose data is at least as recent as theirs. Priority breaks ties toward preferred machines.
+
+Writes acknowledged by only the old primary (`w: 1`) and not yet copied can be **rolled back** when it rejoins: they're saved to a rollback file, not applied. With `w: "majority"` (**MongoDB 9**) acknowledged writes survive failover.
+
+## Reading from secondaries
+
+```js
+db.loans.find().readPref("secondaryPreferred")
+// or in the connection string: ?readPreference=secondaryPreferred
+```
+
+Good for analytics, backups, and serving users in a region near a secondary. Watch for **replication lag**: `rs.printSecondaryReplicationInfo()` shows how far behind each secondary is. A user who saves and then reads from a lagging secondary sees old data.
+
+## A three-member set on your machine
+
+```bash
+docker network create mongo-rs
+for n in 1 2 3; do
+  docker run -d --name m$n --net mongo-rs mongo:8 --replSet rs0 --bind_ip_all
+done
+docker exec -it m1 mongosh --eval 'rs.initiate({ _id: "rs0", members: [
+  { _id: 0, host: "m1:27017" }, { _id: 1, host: "m2:27017" }, { _id: 2, host: "m3:27017" } ] })'
+docker exec -it m1 mongosh --eval 'rs.status().members.map(m => m.name + " " + m.stateStr)'
+```
+
+Connect apps with all members listed: `mongodb://m1,m2,m3/library?replicaSet=rs0`. The driver discovers which one is primary and follows elections.
+
+<Callout kind="tip" title="Test failover before you need it">
+<code>rs.stepDown()</code> on the primary forces an election. Run it while your app is under load and watch what errors it shows. Modern drivers retry a failed write once (retryable writes), so a well-written app should barely notice.
+</Callout>
+
+## Try it
+
+The playground imitates the idea with ordinary collections: `secondary` is a copy of `members` as it was, and `oplog` holds four changes the primary made since. Replaying them in order brings the secondary up to date.
+
+<Mongo title="Replay an oplog" setup={OPLOG} code={`db.oplog.find().sort({ ts: 1 }).forEach(e => {
+  if (e.op === "i") db.secondary.insertOne(e.o);
+  else if (e.op === "u") db.secondary.updateOne(e.o2, e.o);
+  else if (e.op === "d") db.secondary.deleteOne(e.o);
+});
+db.secondary.find({}, { name: 1, city: 1 })`} />
+
+## Challenges
+
+<MongoCh setup={OPLOG} ask="A secondary reports it has applied up to ts 2. Which oplog entries does it still need? Return them in ts order, showing only ts and op (no _id)." sol={`db.oplog.find({ ts: { $gt: 2 } }, { ts: 1, op: 1, _id: 0 }).sort({ ts: 1 })`} ordered start={`db.oplog.find({}, { ts: 1, op: 1, _id: 0 })`} />
+
+<MongoCh setup={OPLOG} ask="Rebuild the secondary as it was at ts 2 (a point in time): replay only entries with ts up to 2, in order. The check reads the secondary's names and cities." sol={`db.oplog.find({ ts: { $lte: 2 } }).sort({ ts: 1 }).forEach(e => {
+  if (e.op === "i") db.secondary.insertOne(e.o);
+  else if (e.op === "u") db.secondary.updateOne(e.o2, e.o);
+  else if (e.op === "d") db.secondary.deleteOne(e.o);
+})`} check={`db.secondary.find({}, { _id: 0, name: 1, city: 1 })`} start={`db.oplog.find().sort({ ts: 1 }).forEach(e => {
+  if (e.op === "i") db.secondary.insertOne(e.o);
+  else if (e.op === "u") db.secondary.updateOne(e.o2, e.o);
+  else if (e.op === "d") db.secondary.deleteOne(e.o);
+})`} />
+
+<MongoCh setup={OPLOG} ask="The primary db1 is down. Using db.nodes, pick the member that would win the election: a secondary (not an arbiter) with priority above 0, the most recent lastApplied, then the highest priority. Return just that one node document." sol={`db.nodes.find({ state: "secondary", priority: { $gt: 0 } }).sort({ lastApplied: -1, priority: -1 }).limit(1)`} start={`db.nodes.find({ state: "secondary" }).limit(1)`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Which member of a replica set accepts writes?", ["Any member", "Only the primary", "The arbiter", "The member with the most data"], 1, "Secondaries only apply what the primary has done."],
+  ["Why are oplog entries idempotent?", ["To save space", "So applying an entry twice gives the same result, which makes recovery and retries safe", "For security", "So they can be sorted"], 1, "An $inc is logged as the resulting $set for this reason."],
+  ["Why use 3 voting members rather than 2?", ["Faster reads", "With 2, losing one leaves no majority, so no primary can be elected", "MongoDB requires odd numbers", "To save money"], 1, "A majority of 3 is 2, so one member can fail and the set still works."],
+  ["What happens to w: 1 writes that only the old primary had when it failed?", ["They're kept", "They're rolled back when it rejoins, saved to a rollback file", "They're copied to all members", "They cause an error"], 1, "w: 'majority' writes can't be rolled back this way."],
+  ["What is replication lag?", ["Slow queries on the primary", "How far a secondary is behind the primary's latest write", "Network latency to the client", "Time to elect a primary"], 1, "Reads from a lagging secondary can return old data."],
+]} />
+
+## Exercises
+
+### 1. How many can fail?
+
+How many members can fail, and the set still elect a primary, with 3, 4 and 5 voting members?
+
+<details>
+<summary>Show the answer</summary>
+
+3 members: 1. 4 members: still 1 (a majority of 4 is 3), so the fourth adds cost but no extra tolerance. 5 members: 2. That's why odd numbers are used.
+
+</details>
+
+### 2. Design for two data centres
+
+The main data centre is in Dhaka and a disaster-recovery site in Singapore. Lay out a 5-member set.
+
+<details>
+<summary>Show the answer</summary>
+
+Three members in Dhaka (normal priority) and two in Singapore with `priority: 0` or lower priority. Dhaka keeps a majority on its own, so normal elections stay local; if Dhaka is lost entirely you reconfigure Singapore by hand. For automatic failover across sites, use three sites (2 + 2 + 1).
+
+</details>
+
+### 3. Lag symptoms
+
+Users report their comments vanish for a few seconds after posting, then reappear. What's the likely cause and fix?
+
+<details>
+<summary>Show the answer</summary>
+
+The app writes to the primary but reads with `secondaryPreferred`, so the next page load hits a lagging secondary. Read from the primary for the user's own recent data, or use a causally consistent session.
+
+</details>
+
+## Build: a three-member replica set, with a failover test
+
+Run the Docker commands above. Write a small script that inserts a document every 100 ms and logs errors. While it runs, stop the primary's container (`docker stop m1`), watch `rs.status()` on another member until a new primary appears, then start `m1` again. Write down how long writes failed and how many inserts, if any, were lost with `w: 1` versus `w: "majority"`.

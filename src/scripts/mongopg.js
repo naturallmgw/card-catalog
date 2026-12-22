@@ -39,15 +39,18 @@ function plan(docs, filter, sort, nRet) {
   const sortK = Object.keys(sort || {});
   let best = null;
   for (const ix of idxOf(docs)) {
-    const keys = Object.keys(ix.key); let used = 0;
-    for (const k of keys) { if (fields.includes(k)) used++; else break; }
-    const sortOk = sortK.length && keys.slice(used, used + sortK.length).join() === sortK.join();
-    const score = used * 2 + (sortOk ? 1 : 0);
+    // Walk the index keys: equality fields extend the prefix; a range field is used but ends it,
+    // and a sort can only come from keys right after the equality fields (equality, sort, range).
+    const isRange = (v) => v && typeof v === 'object' && !(v instanceof Date) && !Array.isArray(v) && Object.keys(v).some((o) => ['$gt', '$gte', '$lt', '$lte', '$ne', '$nin', '$regex', '$exists'].includes(o));
+    const keys = Object.keys(ix.key); let used = 0, eq = 0, ranged = false;
+    for (const k of keys) { if (!fields.includes(k)) break; used++; if (isRange(filter[k])) { ranged = true; break; } eq++; }
+    const sortOk = sortK.length && keys.slice(eq, eq + sortK.length).join() === sortK.join() && (!ranged || used === eq);
+    const score = used * 2 + (sortOk ? 2.5 : 0);
     if (score > 0 && (!best || score > best.score)) best = { ix, used, sortOk, score };
   }
   const total = docs.length;
   if (!best) return { queryPlanner: { winningPlan: sortK.length ? { stage: 'SORT', inputStage: { stage: 'COLLSCAN' } } : { stage: 'COLLSCAN' } }, executionStats: { nReturned: nRet, totalKeysExamined: 0, totalDocsExamined: total } };
-  const pre = best.used ? Object.fromEntries(Object.keys(best.ix.key).slice(0, best.used).map((k) => [k, filter[k]])) : {};
+  const pre = best.used ? Object.fromEntries(Object.keys(best.ix.key).slice(0, best.used).filter((k) => k in (filter || {})).map((k) => [k, filter[k]])) : {};
   const scanned = best.used ? find(docs, pre).all().length : total;
   let stage = { stage: 'FETCH', inputStage: { stage: 'IXSCAN', indexName: best.ix.name, keyPattern: best.ix.key } };
   if (sortK.length && !best.sortOk) stage = { stage: 'SORT', inputStage: stage };
@@ -78,7 +81,26 @@ function makeDb(data) {
       countDocuments: (f) => find(docs(), f || {}).all().length,
       estimatedDocumentCount: () => docs().length,
       distinct: (field, f) => { const out = []; find(docs(), f || {}).all().forEach((d) => { let v = field.split('.').reduce((o, k) => (o == null ? undefined : o[k]), d); (Array.isArray(v) ? v : [v]).forEach((x) => { if (x !== undefined && !out.some((y) => JSON.stringify(y) === JSON.stringify(x))) out.push(x); }); }); return out; },
-      aggregate: (pipe) => { if (!Array.isArray(pipe)) throw new Error('aggregate() takes an array of stages: aggregate([ {...}, {...} ])'); return structuredClone(aggregate(docs(), pipe, { collectionResolver: resolver })); },
+      aggregate: (pipe) => {
+        if (!Array.isArray(pipe)) throw new Error('aggregate() takes an array of stages: aggregate([ {...}, {...} ])');
+        const last = pipe[pipe.length - 1] || {};
+        if (last.$out || last.$merge) {
+          // $out replaces a collection with the results; $merge upserts them into one (simple form).
+          const out = structuredClone(aggregate(docs(), pipe.slice(0, -1), { collectionResolver: resolver }));
+          if (last.$out) { data[typeof last.$out === 'string' ? last.$out : last.$out.coll] = out; return []; }
+          const m = typeof last.$merge === 'string' ? { into: last.$merge } : last.$merge;
+          const into = typeof m.into === 'string' ? m.into : m.into.coll, on = m.on || '_id';
+          const keys = Array.isArray(on) ? on : [on];
+          data[into] ||= [];
+          for (const d of out) {
+            const t = data[into].find((x) => keys.every((k) => JSON.stringify(x[k]) === JSON.stringify(d[k])));
+            if (t) { if ((m.whenMatched || 'merge') === 'replace') Object.keys(t).forEach((k) => { if (k !== '_id') delete t[k]; }); if (m.whenMatched !== 'keepExisting') Object.assign(t, d); }
+            else if ((m.whenNotMatched || 'insert') === 'insert') data[into].push(d);
+          }
+          return [];
+        }
+        return structuredClone(aggregate(docs(), pipe, { collectionResolver: resolver }));
+      },
       insertOne: (d) => { const doc = { _id: nextId(), ...d }; docs().push(doc); return { acknowledged: true, insertedId: doc._id }; },
       insertMany: (arr) => { const ids = arr.map((d) => { const doc = { _id: nextId(), ...d }; docs().push(doc); return doc._id; }); return { acknowledged: true, insertedIds: ids }; },
       updateOne: (f, u, o = {}) => { const r = updateOne(docs(), f, u, o.arrayFilters ? { arrayFilters: o.arrayFilters } : {}); if (!r.matchedCount && o.upsert) { const doc = { _id: nextId(), ...Object.fromEntries(Object.entries(f).filter(([k, v]) => !k.startsWith('$') && (v === null || typeof v !== 'object'))) }; docs().push(doc); updateOne(docs(), { _id: doc._id }, u); return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedId: doc._id }; } return { acknowledged: true, matchedCount: r.matchedCount, modifiedCount: r.modifiedCount }; },
@@ -150,20 +172,26 @@ $$('.mongopg').forEach((el) => {
   const freshS = () => { const d = fresh(); if (setup) evaluate(makeDb(d), setup); return d; };
   let data = freshS(), db = makeDb(data);
   const schema = () => { $('.schema', el).innerHTML = Object.keys(data).map((n) => `<button type="button" data-c="${esc(n)}"><b>db.${esc(n)}</b>${data[n].length} documents</button>`).join(''); };
+  // Running the same changing script twice (a second insert, a second $inc) starts it from fresh data.
+  const writes = (q) => /\.(insert|update|delete|replace|createIndex|dropIndex|drop|createCollection|bulkWrite|findOneAnd)\w*\s*\(|\$out\b|\$merge\b/.test(q);
+  let lastWrite = null;
   const go = () => {
+    const q = ta.value, again = q === lastWrite;
+    if (again) { data = freshS(); db = makeDb(data); }
+    lastWrite = writes(q) ? q : null;
     try {
-      const r = evaluate(db, ta.value);
+      const r = evaluate(db, q);
       let h = r.prints.length ? r.prints.join('\n') + '\n' : '';
       if (Array.isArray(r.value)) h += `<span class="cnt">${r.value.length} document${r.value.length === 1 ? '' : 's'}</span>` + (r.value.length ? show(r.value) : '<span class="j-b">[]</span>');
       else if (r.value !== undefined) h += show(r.value);
-      out.innerHTML = h || '<span class="cnt">Done. Nothing to show.</span>';
+      out.innerHTML = (again ? '<span class="cnt">Ran on fresh data, because this code changes the data and running it twice would apply the change twice.</span>\n' : '') + (h || '<span class="cnt">Done. Nothing to show.</span>');
     } catch (e) { out.innerHTML = `<span class="err">${esc(e.name === 'SyntaxError' ? 'Syntax error: ' : 'Error: ')}${esc(e.message)}</span>`; }
     schema();
   };
   schema(); go();
   $('.run', el).onclick = go;
   $('.rq', el).onclick = () => { ta.value = start; ta.focus(); };
-  $('.rd', el).onclick = () => { data = freshS(); db = makeDb(data); schema(); out.innerHTML = '<span class="cnt">Data reset to the original library.</span>'; };
+  $('.rd', el).onclick = () => { data = freshS(); db = makeDb(data); lastWrite = null; schema(); out.innerHTML = '<span class="cnt">Data reset to the original library.</span>'; };
   $('.schema', el).addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; ta.value = `db.${b.dataset.c}.find()`; go(); });
   editorKeys(ta, go);
 });

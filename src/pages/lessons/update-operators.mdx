@@ -1,0 +1,162 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Update operators"
+track: m
+module: m4
+meta: "about 50 minutes · $set, $unset, $inc, $mul, $rename; $push, $addToSet, $pull, $pop; positional $, $[] and arrayFilters; upserts · live shell · 3 challenges · 5-question quiz · 3 exercises"
+lede: "An update in MongoDB says what to change, not what the whole document should become. Learn the field operators, the array operators that add, remove and deduplicate, the positional operators that change one element inside an array, and upserts, then build a reading list each member can edit."
+---
+import Fig from '../../components/Fig.astro';
+import Mongo from '../../components/Mongo.astro';
+import MongoCh from '../../components/MongoCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const LISTS = `db.members.updateOne({ _id: 1 }, { $set: { list: [ { book: 3, status: "done" }, { book: 7, status: "reading" }, { book: 15, status: "want" } ], visits: 12 } });
+db.members.updateOne({ _id: 3 }, { $set: { list: [ { book: 1, status: "want" }, { book: 5, status: "reading" } ], visits: 4 } })`;
+
+## The picture
+
+<Fig name="m4-update" wide caption="One updateOne call pushes a book onto Nusrat's list and adds 1 to her visits. Everything else in the document stays as it was, and the change to this one document is atomic." />
+
+Three ideas carry this lesson:
+
+1. **Update operators change parts of a document in place.** Fields you don't mention are left alone.
+2. **Several operators can go in one update**, and a single-document update is atomic: nobody sees half of it.
+3. **Arrays have their own operators**, and positional operators let you change one element without rewriting the array.
+
+## Field operators
+
+| Operator | Does | Example |
+|---|---|---|
+| `$set` | set a field (creates it if missing) | `{ $set: { city: "Dhaka", "address.road": "12" } }` |
+| `$unset` | remove a field | `{ $unset: { phone: "" } }` |
+| `$inc` | add to a number (negative to subtract) | `{ $inc: { copies: -1 } }` |
+| `$mul` | multiply | `{ $mul: { fine: 1.5 } }` |
+| `$min`, `$max` | set only if lower / higher | `{ $max: { bestScore: 87 } }` |
+| `$rename` | rename a field | `{ $rename: { town: "city" } }` |
+| `$currentDate` | set to the server's time | `{ $currentDate: { updatedAt: true } }` |
+
+`$inc` is the safe way to change counters. Reading a value, adding 1 in your app and writing it back loses updates when two requests do it at once; `$inc` happens inside the database, atomically.
+
+## Array operators
+
+```js
+db.members.updateOne({ _id: 3 }, { $push: { list: { book: 9, status: "want" } } })     // append
+db.members.updateOne({ _id: 3 }, { $addToSet: { tags: "night-owl" } })                 // append if absent
+db.members.updateOne({ _id: 3 }, { $pull: { list: { book: 1 } } })                     // remove matching
+db.members.updateOne({ _id: 3 }, { $pop: { list: 1 } })                                // remove last (-1: first)
+db.members.updateOne({ _id: 3 }, { $push: { history: { $each: [101, 102], $slice: -50 } } })  // add several, keep the last 50
+```
+
+`$addToSet` compares whole values: `{ book: 9, status: "want" }` and `{ book: 9, status: "done" }` are different, so both would be kept. `$push` with `$slice` is how you keep a capped list, such as the 50 most recent events.
+
+## Changing one element: $, $[] and arrayFilters
+
+```js
+// $ : the first element that matched the filter
+db.members.updateOne({ _id: 3, "list.book": 5 }, { $set: { "list.$.status": "done" } })
+
+// $[] : every element
+db.members.updateOne({ _id: 3 }, { $set: { "list.$[].status": "want" } })
+
+// $[name] with arrayFilters: every element that matches a condition
+db.members.updateOne(
+  { _id: 3 },
+  { $set: { "list.$[item].status": "done" } },
+  { arrayFilters: [ { "item.status": "reading" } ] })
+```
+
+For `$`, the array must appear in the filter so MongoDB knows which element matched. `arrayFilters` is more explicit and can match several elements.
+
+<Callout kind="warn" title="Two operators, one path">
+One update can't touch the same field twice. <code>{'{'} $push: {'{'} list: … {'}'}, $pull: {'{'} list: … {'}'} {'}'}</code> fails with a conflict error. To move a book within the list, run two updates, or rebuild the array with an update pipeline (an array of aggregation stages instead of an operator document).
+</Callout>
+
+## Upserts
+
+```js
+db.stats.updateOne(
+  { _id: "2026-12-22" },
+  { $inc: { loans: 1 }, $setOnInsert: { created: new Date() } },
+  { upsert: true })
+```
+
+If nothing matches, MongoDB inserts a new document built from the filter's equality fields plus the update. `$setOnInsert` sets fields only on that insert. Upserts are how you keep a counter per day without checking first. Under concurrency, give the filter field a unique index, or two upserts can both insert.
+
+## Try it
+
+Members 1 and 3 have a reading list in this playground. Run it, then change it to mark book 7 done for member 1.
+
+<Mongo title="A reading list" setup={LISTS} code={`db.members.updateOne({ _id: 3 }, { $push: { list: { book: 9, status: "want" } }, $inc: { visits: 1 } });
+db.members.updateOne({ _id: 3, "list.book": 5 }, { $set: { "list.$.status": "done" } });
+db.members.findOne({ _id: 3 }, { name: 1, list: 1, visits: 1 })`} />
+
+## Challenges
+
+<MongoCh setup={LISTS} ask="Member 1 has finished book 15. Change that list entry's status to 'done' using the positional $ operator. The check reads member 1's list." sol={`db.members.updateOne({ _id: 1, "list.book": 15 }, { $set: { "list.$.status": "done" } })`} check={`db.members.findOne({ _id: 1 }).list`} start={`db.members.updateOne({ _id: 1 }, { $set: { status: "done" } })`} />
+
+<MongoCh setup={LISTS} ask="Remove book 1 from member 3's list with $pull, and in the same update add 1 to their visits. The check reads member 3." sol={`db.members.updateOne({ _id: 3 }, { $pull: { list: { book: 1 } }, $inc: { visits: 1 } })`} check={`db.members.findOne({ _id: 3 }, { list: 1, visits: 1 })`} start={`db.members.updateOne({ _id: 3 }, { $inc: { visits: 1 } })`} />
+
+<MongoCh setup={LISTS} ask="Member 1 wants every book currently 'reading' set back to 'want'. Use $[name] with arrayFilters. The check reads member 1's list." sol={`db.members.updateOne({ _id: 1 }, { $set: { "list.$[x].status": "want" } }, { arrayFilters: [ { "x.status": "reading" } ] })`} check={`db.members.findOne({ _id: 1 }).list`} start={`db.members.updateOne({ _id: 1 }, { $set: { "list.$[].status": "want" } })`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Two requests both read copies = 2, add 1 and write 3. What should the app have used?", ["replaceOne", "$inc, which changes the value atomically in the database", "$set: { copies: 3 }", "A second collection"], 1, "Read, change, write in the app loses an update under concurrency. $inc doesn't."],
+  ["What's the difference between $push and $addToSet?", ["None", "$addToSet adds the value only if an equal value isn't already in the array", "$push removes duplicates", "$addToSet sorts the array"], 1, "$addToSet compares the whole value, so objects must be exactly equal to count as duplicates."],
+  ["How does 'list.$.status' know which element to change?", ["It changes all of them", "It uses the first element that matched the array condition in the filter", "It picks one at random", "It changes the last one"], 1, "The filter must include a condition on the array, such as 'list.book': 5."],
+  ["What does { upsert: true } do when no document matches?", ["Nothing", "Inserts a new document built from the filter and the update", "Raises an error", "Updates every document"], 1, "$setOnInsert sets extra fields only in that case."],
+  ["Why does { $push: { list: x }, $pull: { list: y } } fail?", ["$pull is deprecated", "Two operators can't change the same path in one update", "Arrays can't be pulled", "It needs upsert"], 1, "Split it into two updates, or use an update pipeline."],
+]} />
+
+## Exercises
+
+### 1. A view counter
+
+Write the update that adds 1 to a book's `views` and records the time of the last view, creating both fields if they don't exist.
+
+<details>
+<summary>Show the answer</summary>
+
+```js
+db.books.updateOne({ _id: 7 }, { $inc: { views: 1 }, $currentDate: { lastViewed: true } })
+```
+
+`$inc` on a missing field starts from 0.
+
+</details>
+
+### 2. The last ten searches
+
+Keep each member's ten most recent search terms in `searches`, newest last.
+
+<details>
+<summary>Show the answer</summary>
+
+```js
+db.members.updateOne({ _id: 3 }, { $push: { searches: { $each: ["dragons"], $slice: -10 } } })
+```
+
+`$slice: -10` keeps the last ten elements after the push.
+
+</details>
+
+### 3. Tidy a field name
+
+Half the member documents use `town` and half use `city`. Fix them in one statement.
+
+<details>
+<summary>Show the answer</summary>
+
+```js
+db.members.updateMany({ town: { $exists: true } }, { $rename: { town: "city" } })
+```
+
+Filter on `$exists` so documents that already use `city` aren't touched.
+
+</details>
+
+## Build: a reading list where each member can add, move and remove books
+
+Give members a `list` array of `{ book, status, added }` entries. Write the five updates the app needs: add a book (without duplicates), change one entry's status, remove a book, move a book to the top (two updates: pull, then push with `$position: 0`), and clear all finished books. Run each in mongosh and show the document after every step.

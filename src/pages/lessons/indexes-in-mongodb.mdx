@@ -1,0 +1,149 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Indexes in MongoDB"
+track: m
+module: m8
+meta: "about 50 minutes · single-field and compound indexes, the equality, sort, range rule, multikey, text, geospatial, TTL and partial indexes, explain() · simulated plans in the shell · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Without an index, every find reads every document in the collection. MongoDB's indexes are B-trees like SQL's, with a few extra kinds for arrays, text, maps and expiring data. Learn which index serves which query, the equality, sort, range rule for compound indexes, and how to read explain() to prove an index is used."
+---
+import Fig from '../../components/Fig.astro';
+import Mongo from '../../components/Mongo.astro';
+import MongoCh from '../../components/MongoCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="m8-esr" wide caption="For a query with an equality filter, a sort and a range filter, put the index fields in that order: Equality, Sort, Range. Then the database reads only matching keys, already in sorted order." />
+
+Three ideas carry this lesson:
+
+1. **An index is a sorted copy of some fields, pointing at the documents.** A query that matches its prefix can jump to the right place (IXSCAN) instead of reading everything (COLLSCAN).
+2. **Compound index order matters:** equality fields first, then sort fields, then range fields.
+3. **Check with explain().** Compare documents examined with documents returned; a big gap means a missing or wrong index.
+
+## Creating indexes
+
+```js
+db.loans.createIndex({ "member.id": 1 })                           // single field, ascending
+db.loans.createIndex({ "member.id": 1, loaned: -1 })               // compound
+db.members.createIndex({ email: 1 }, { unique: true })             // unique
+db.loans.getIndexes()
+db.loans.dropIndex("member.id_1")
+```
+
+Every collection has a unique index on `_id`. For a single field, 1 or -1 doesn't matter (the B-tree is read either way); in a compound index the directions matter for sorts on several fields.
+
+## Which queries an index serves
+
+An index on `{ a: 1, b: 1, c: 1 }` can serve filters on `a`, on `a` and `b`, and on `a`, `b` and `c`: its **prefixes**. A filter on `b` alone can't seek in it, just as in SQL (**SQL 15**). It can also return results sorted by `a, b` without a sort step.
+
+## The equality, sort, range rule
+
+For `find({ "member.id": 3, loaned: { $gte: … } }).sort({ "book.title": 1 })`:
+
+- `member.id` is an **equality** match
+- `book.title` is the **sort**
+- `loaned` is a **range**
+
+The best index is `{ "member.id": 1, "book.title": 1, loaned: 1 }`. With equality first, the database jumps to member 3; the keys under it are already in title order, so no sort is needed; the range is checked on the index keys as they're read. Put the range before the sort (`{ "member.id": 1, loaned: 1, "book.title": 1 }`) and the results come out in date order, so MongoDB adds a blocking in-memory SORT stage.
+
+## Reading explain()
+
+```js
+db.loans.find({ "member.id": 3 }).explain("executionStats")
+```
+
+Look at:
+
+- `winningPlan.stage`: `COLLSCAN` (full scan), `IXSCAN` (index), `FETCH` (load documents), `SORT` (in-memory sort, a warning sign), `PROJECTION_COVERED` (answered from the index alone).
+- `executionStats.nReturned` against `totalKeysExamined` and `totalDocsExamined`. Ideal: all three about equal. Examined 50,000 to return 12 means the index doesn't fit the query.
+
+<Callout kind="note" title="About the playground">
+Mingo has no real indexes, so the shell records the indexes you create and works out the plan MongoDB would choose using the rules in this lesson. The plan shapes match the server's; the counts are for this small library.
+</Callout>
+
+## Special kinds of index
+
+| Kind | For | Example |
+|---|---|---|
+| **Multikey** | array fields; one entry per element, created automatically | `createIndex({ tags: 1 })` then `find({ tags: "magic" })` |
+| **Text** | word search with stemming | `createIndex({ title: "text", summary: "text" })`, `find({ $text: { $search: "wizard" } })` |
+| **2dsphere** | places on the globe | `find({ loc: { $near: { $geometry: point, $maxDistance: 2000 } } })` |
+| **TTL** | delete documents after a time | `createIndex({ createdAt: 1 }, { expireAfterSeconds: 3600 })` |
+| **Partial** | only documents matching a filter | `createIndex({ loaned: 1 }, { partialFilterExpression: { returned: null } })` |
+| **Hashed** | hashed shard keys (**MongoDB 11**) | `createIndex({ member_id: "hashed" })` |
+| **Wildcard** | unpredictable field names | `createIndex({ "meta.$**": 1 })` |
+
+A compound index can include at most one array field. TTL deletion runs about once a minute, so documents can outlive their time a little. For serious search, Atlas Search beats text indexes (**MongoDB 12**).
+
+## Costs
+
+Every index slows inserts and updates (each write updates every index), takes disk and memory, and should fit in RAM with the working set. `db.loans.aggregate([{ $indexStats: {} }])` shows how often each index is used; drop the ones nobody uses. Build indexes on big collections in quiet periods; since MongoDB 4.2 builds don't block reads and writes for long.
+
+## Try it
+
+Run it: the plan is a COLLSCAN with a SORT. Then add the line below before the query and run again.
+
+<Mongo title="A slow find made fast" code={`db.loans.find({ "member.id": 3 }).sort({ loaned: 1 }).explain("executionStats")`} />
+
+```js
+db.loans.createIndex({ "member.id": 1, loaned: 1 });
+```
+
+## Challenges
+
+<MongoCh ask="Create the index that lets find({ 'member.city': 'Dhaka' }) seek instead of scanning. The check shows that query's winning plan." sol={`db.loans.createIndex({ "member.city": 1 })`} check={`db.loans.find({ "member.city": "Dhaka" }).explain().queryPlanner.winningPlan`} start={`db.loans.createIndex({ "member.name": 1 })`} />
+
+<MongoCh ask="Create the compound index that follows the equality, sort, range rule for: find({ 'member.id': 3, loaned: { $gte: … } }).sort({ 'book.title': 1 }). The check shows the winning plan, which must have no SORT stage." sol={`db.loans.createIndex({ "member.id": 1, "book.title": 1, loaned: 1 })`} check={`db.loans.find({ "member.id": 3, loaned: { $gte: ISODate("2026-10-01") } }).sort({ "book.title": 1 }).explain().queryPlanner.winningPlan`} start={`db.loans.createIndex({ "member.id": 1, loaned: 1, "book.title": 1 })`} />
+
+<MongoCh ask="Sessions should disappear an hour after createdAt. Create a TTL index on db.sessions for createdAt with expireAfterSeconds 3600. The check lists the collection's indexes." sol={`db.sessions.createIndex({ createdAt: 1 }, { expireAfterSeconds: 3600 })`} check={`db.sessions.getIndexes()`} start={`db.sessions.createIndex({ createdAt: 1 })`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["An index on { a: 1, b: 1 } exists. Which filter can't seek with it?", ["{ a: 5 }", "{ a: 5, b: 7 }", "{ b: 7 }", "{ a: 5, b: { $gt: 1 } }"], 2, "Only prefixes of the index can be used to seek."],
+  ["Following the ESR rule, how should you order an index for equality on status, sort on created and a range on price?", ["{ price, created, status }", "{ status: 1, created: 1, price: 1 }", "{ created: 1, status: 1, price: 1 }", "{ status: 1, price: 1, created: 1 }"], 1, "Equality, then sort, then range: the results come out of the index already sorted."],
+  ["explain() shows totalDocsExamined 40,000 and nReturned 15. What does that mean?", ["The query is efficient", "The index is missing or doesn't fit the filter", "The data is corrupt", "The cache is cold"], 1, "Good plans examine about as many documents as they return."],
+  ["What does a TTL index do?", ["Speeds up time queries only", "Deletes documents automatically after a set time", "Encrypts dates", "Limits queries to an hour"], 1, "A background task removes expired documents about once a minute."],
+  ["What is a multikey index?", ["An index with many fields", "An index on an array field, with one key per element", "A unique index", "A hashed index"], 1, "MongoDB creates it automatically when the indexed field holds arrays."],
+]} />
+
+## Exercises
+
+### 1. Choose the index
+
+The app runs `db.books.find({ genre: "Fiction", year: { $gte: 1950 } }).sort({ title: 1 })`. Write the index.
+
+<details>
+<summary>Show the answer</summary>
+
+`db.books.createIndex({ genre: 1, title: 1, year: 1 })`: equality on genre, then the sort on title, then the range on year.
+
+</details>
+
+### 2. Covered query
+
+Make `db.members.find({ city: "Dhaka" }, { name: 1, _id: 0 })` answerable from the index alone.
+
+<details>
+<summary>Show the answer</summary>
+
+`db.members.createIndex({ city: 1, name: 1 })`. The filter and the projected fields are all in the index, and `_id` is excluded, so explain shows `PROJECTION_COVERED` with `totalDocsExamined: 0`.
+
+</details>
+
+### 3. Too many indexes
+
+A collection has 14 indexes and inserts are slow. How do you decide which to drop?
+
+<details>
+<summary>Show the answer</summary>
+
+Run `$indexStats` to see each index's usage count since the last restart; drop unused ones (after checking with the team, and ideally hiding them first with `db.coll.hideIndex(name)` to test). Also drop indexes that are prefixes of another index, such as `{ a: 1 }` when `{ a: 1, b: 1 }` exists.
+
+</details>
+
+## Build: a slow find made fast, checked with explain
+
+On your own MongoDB, insert a million loan documents with a script. Pick three realistic queries, run each with `explain("executionStats")` and note the plan, keys and documents examined, and time. Add the right index for each (following ESR), run them again, and write down the before and after numbers.

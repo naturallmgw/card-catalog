@@ -1,0 +1,236 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Aggregation in depth"
+track: m
+module: m7
+meta: "about 60 minutes · $lookup, $facet, $bucket, $addFields, $replaceRoot, expressions, $setWindowFields, $merge and $out · live shell · 3 challenges · 5-question quiz · 3 exercises"
+lede: "The basic pipeline filters, groups and sorts. The full toolkit joins collections, computes new fields with expressions, runs several pipelines at once, puts values into ranges, adds running totals and ranks, and writes its results back into a collection. Learn each stage, then build a dashboard query that returns every chart in a single call."
+---
+import Fig from '../../components/Fig.astro';
+import Mongo from '../../components/Mongo.astro';
+import MongoCh from '../../components/MongoCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="m7-lookup" wide caption="$lookup takes each loan, finds the books whose _id equals its book_id, and adds them as an array field. It's a left outer join: a loan with no matching book gets an empty array." />
+
+Three ideas carry this lesson:
+
+1. **Expressions compute values** inside stages: `{ $multiply: ["$copies", 2] }`, `{ $cond: […] }`, date and string operators.
+2. **`$lookup` joins, `$facet` branches, `$setWindowFields` looks across rows.** Together they cover most of what SQL reporting does.
+3. **`$merge` and `$out` write results to a collection**, which is how you build materialised summaries.
+
+## Reshaping: $addFields, $project, $replaceRoot
+
+```js
+db.loans.aggregate([
+  { $addFields: { late: { $gt: ["$days", 14] } } },        // keep everything, add one field
+  { $project: { _id: 0, title: "$book.title", late: 1 } },  // choose and rename
+])
+
+db.loans.aggregate([ { $replaceRoot: { newRoot: "$member" } } ])   // the member becomes the document
+```
+
+`$set` is another name for `$addFields`; `$unset` removes fields.
+
+## Expressions
+
+Expressions use `$field` for a value from the document and operators as objects:
+
+| Kind | Examples |
+|---|---|
+| arithmetic | `$add`, `$subtract`, `$multiply`, `$divide`, `$round` |
+| comparison and logic | `$eq`, `$gt`, `$and`, `$or`, `$cond`, `$ifNull`, `$switch` |
+| strings | `$concat`, `$toUpper`, `$substrCP`, `$split`, `$regexMatch` |
+| dates | `$year`, `$month`, `$dayOfWeek`, `$dateDiff`, `$dateTrunc`, `$dateToString` |
+| arrays | `$size`, `$filter`, `$map`, `$reduce`, `$in`, `$arrayElemAt` |
+
+```js
+{ $cond: [ { $eq: ["$returned", null] }, "out", "back" ] }
+{ $ifNull: ["$author.country", "Unknown"] }
+{ $dateDiff: { startDate: "$loaned", endDate: "$$NOW", unit: "day" } }
+```
+
+To use expressions inside `$match`, wrap them in `$expr`: `{ $match: { $expr: { $gt: ["$copies", "$loanCount"] } } }`.
+
+## $lookup
+
+```js
+db.loans.aggregate([
+  { $lookup: { from: "books", localField: "book.id", foreignField: "_id", as: "bookDoc" } },
+  { $unwind: "$bookDoc" },                    // array of one → the object
+  { $group: { _id: "$bookDoc.author.country", loans: { $sum: 1 } } }
+])
+```
+
+A second form takes a sub-pipeline, for conditions beyond equality:
+
+```js
+{ $lookup: { from: "loans", let: { m: "$_id" },
+  pipeline: [ { $match: { $expr: { $and: [ { $eq: ["$member.id", "$$m"] }, { $eq: ["$returned", null] } ] } } } ],
+  as: "outNow" } }
+```
+
+Index `foreignField` in the other collection, or each document's lookup scans it (an N+1 inside the database). If you `$lookup` on almost every query, reconsider the model (**MongoDB 5**).
+
+## $facet: several pipelines at once
+
+```js
+db.books.aggregate([
+  { $facet: {
+      byGenre: [ { $group: { _id: "$genre", n: { $sum: 1 } } }, { $sort: { n: -1 } } ],
+      byCentury: [ { $bucket: { groupBy: "$year", boundaries: [0, 1900, 1950, 2000, 2100] } } ],
+      total: [ { $count: "books" } ]
+  } }
+])
+```
+
+One call, one result document with a field per facet: exactly what a dashboard or a search page with filter counts needs.
+
+## $bucket and $bucketAuto
+
+`$bucket` groups by ranges you choose; documents outside every range need a `default` bucket or cause an error. `$bucketAuto` picks boundaries so buckets hold about the same number of documents. `$sortByCount: "$genre"` is a shortcut for group, count and sort.
+
+## $setWindowFields
+
+Window functions, as in **SQL 14**:
+
+```js
+db.loans.aggregate([
+  { $setWindowFields: {
+      partitionBy: "$member.id",
+      sortBy: { loaned: 1 },
+      output: {
+        nth:        { $documentNumber: {} },
+        runningDays: { $sum: "$days", window: { documents: ["unbounded", "current"] } }
+      } } }
+])
+```
+
+## Writing results: $out and $merge
+
+```js
+// replace a collection with the results
+db.loans.aggregate([ { $group: { _id: "$book.genre", loans: { $sum: 1 } } }, { $out: "genre_stats" } ])
+
+// fold results into an existing collection
+db.loans.aggregate([
+  { $group: { _id: "$member.id", loanCount: { $sum: 1 } } },
+  { $merge: { into: "members", on: "_id", whenMatched: "merge", whenNotMatched: "discard" } }
+])
+```
+
+`$merge` is how you keep a computed field (**MongoDB 5**) up to date on a schedule, or build an incremental summary: run it every hour over the last hour's data.
+
+<Callout kind="tip" title="Pipeline speed">
+Put <code>$match</code> and <code>$sort</code> first so they can use indexes; after a <code>$group</code> or <code>$project</code> they can't. Use <code>explain()</code> on aggregate as on find. Each stage holds up to 100 MB in memory unless it can spill to disk, which <code>allowDiskUse</code> controls.
+</Callout>
+
+## Try it
+
+A small dashboard in one call: loans by genre, the books' age buckets, and the total.
+
+<Mongo title="One call, three charts" code={`db.loans.aggregate([
+  { $lookup: { from: "books", localField: "book.id", foreignField: "_id", as: "b" } },
+  { $unwind: "$b" },
+  { $facet: {
+      byGenre:   [ { $sortByCount: "$b.genre" } ],
+      byCentury: [ { $bucket: { groupBy: "$b.year", boundaries: [0, 1900, 1950, 2000, 2100], output: { loans: { $sum: 1 } } } } ],
+      total:     [ { $count: "loans" } ]
+  } }
+])`} />
+
+## Challenges
+
+<MongoCh ask="Count loans by the author's country by joining loans to books with $lookup. Return { _id: country, loans }, most loans first, ties by _id." sol={`db.loans.aggregate([
+  { $lookup: { from: "books", localField: "book.id", foreignField: "_id", as: "b" } },
+  { $unwind: "$b" },
+  { $group: { _id: "$b.author.country", loans: { $sum: 1 } } },
+  { $sort: { loans: -1, _id: 1 } }
+])`} ordered start={`db.loans.aggregate([
+  { $group: { _id: "$book.genre", loans: { $sum: 1 } } }
+])`} />
+
+<MongoCh ask="For each member, count late loans (days greater than 14) using $cond inside $sum. Return { _id: member name, late } sorted by _id, including members whose count is 0." sol={`db.loans.aggregate([
+  { $group: { _id: "$member.name", late: { $sum: { $cond: [ { $gt: ["$days", 14] }, 1, 0 ] } } } },
+  { $sort: { _id: 1 } }
+])`} ordered start={`db.loans.aggregate([
+  { $match: { days: { $gt: 14 } } },
+  { $group: { _id: "$member.name", late: { $sum: 1 } } },
+  { $sort: { _id: 1 } }
+])`} />
+
+<MongoCh ask="Write each member's total number of loans into their member document as loanCount, using $group and $merge (members without loans stay as they are). The check lists members' name and loanCount." sol={`db.loans.aggregate([
+  { $group: { _id: "$member.id", loanCount: { $sum: 1 } } },
+  { $merge: { into: "members", on: "_id", whenMatched: "merge", whenNotMatched: "discard" } }
+])`} check={`db.members.find({}, { _id: 0, name: 1, loanCount: 1 })`} start={`db.loans.aggregate([
+  { $group: { _id: "$member.id", loanCount: { $sum: 1 } } }
+])`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What does $lookup add to each document?", ["One matching document", "An array of matching documents from the other collection", "A count", "A new collection"], 1, "It's a left outer join with the matches as an array; $unwind turns it into separate documents."],
+  ["When do you need $expr in a $match?", ["Never", "When the condition compares two fields of the same document or uses aggregation operators", "For every $match", "Only with $lookup"], 1, "Plain $match uses query operators; $expr lets you use expressions like { $gt: ['$copies', '$loanCount'] }."],
+  ["What does $facet return?", ["One document per input", "One document with a field per sub-pipeline", "An error unless there's one facet", "A cursor per facet"], 1, "Ideal for dashboards: several summaries from one pass over the input."],
+  ["Which stage writes results into an existing collection, updating matches?", ["$out", "$merge", "$project", "$set"], 1, "$out replaces the target collection; $merge upserts into it."],
+  ["Why put $match first in a pipeline?", ["It's required", "It can use indexes and cuts the documents every later stage handles", "It sorts the results", "It enables $lookup"], 1, "After $group or $project, stages work on new documents and indexes no longer apply."],
+]} />
+
+## Exercises
+
+### 1. Late loans, in one pipeline
+
+Return each returned loan's title and days, labelled 'late' when over 14 days and 'on time' otherwise.
+
+<details>
+<summary>Show the answer</summary>
+
+```js
+db.loans.aggregate([
+  { $match: { returned: { $ne: null } } },
+  { $project: { _id: 0, title: "$book.title", days: 1,
+      label: { $cond: [ { $gt: ["$days", 14] }, "late", "on time" ] } } }
+])
+```
+
+</details>
+
+### 2. Translate to SQL
+
+`{ $facet: { byGenre: [ { $sortByCount: "$genre" } ], total: [ { $count: "n" } ] } }` over books.
+
+<details>
+<summary>Show the answer</summary>
+
+SQL needs two queries, or one with a window function:
+
+```sql
+SELECT genre, COUNT(*) AS count, SUM(COUNT(*)) OVER () AS total
+FROM books GROUP BY genre ORDER BY count DESC;
+```
+
+</details>
+
+### 3. Rank books per genre
+
+Rank books within each genre by number of loans using `$setWindowFields`.
+
+<details>
+<summary>Show the answer</summary>
+
+```js
+db.loans.aggregate([
+  { $group: { _id: { genre: "$book.genre", title: "$book.title" }, loans: { $sum: 1 } } },
+  { $setWindowFields: { partitionBy: "$_id.genre", sortBy: { loans: -1 },
+      output: { rank: { $rank: {} } } } }
+])
+```
+
+</details>
+
+## Build: a dashboard query that returns every chart in one call
+
+Pick four charts for a library dashboard (loans per month, top ten books, loans out by city, members by join year). Write one aggregation with `$facet` that returns the data for all four, run it on your own MongoDB, and draw the charts from its output in a small HTML page or a notebook. Then write a scheduled `$merge` that keeps a `daily_stats` collection up to date.

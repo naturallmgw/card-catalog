@@ -1,0 +1,169 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Transactions and consistency"
+track: m
+module: m9
+meta: "about 50 minutes · single-document atomicity, multi-document transactions, write concern, read concern, read preference · live shell for atomic patterns · 3 challenges · 5-question quiz · 3 exercises"
+lede: "MongoDB has always made a change to one document all-or-nothing, and since version 4.0 it has multi-document ACID transactions too. Learn when a single atomic update is enough, how to write a transaction that retries properly, and what write concern, read concern and read preference decide about durability and what your reads can see."
+---
+import Fig from '../../components/Fig.astro';
+import Mongo from '../../components/Mongo.astro';
+import MongoCh from '../../components/MongoCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="m9-txn" wide caption="A transaction groups writes to several documents so they commit together or not at all. Write concern says how many replica set members must have a write before it counts; read concern says which data a read may see." />
+
+Three ideas carry this lesson:
+
+1. **One document, one atomic write.** Every update to a single document, however many fields and arrays it touches, is all-or-nothing and isolated.
+2. **Transactions are for changes that must span documents.** They work, but they cost more, so model so most changes touch one document.
+3. **Durability and freshness are settings:** write concern, read concern and read preference trade safety against speed.
+
+## Single-document atomicity
+
+Most "transactions" in a document database are single updates with a condition:
+
+```js
+// lend a copy only if one is available: check and change in one step
+db.books.updateOne({ _id: 7, copies: { $gt: 0 } }, { $inc: { copies: -1 } })
+// matchedCount: 0 means none left, and nothing changed
+```
+
+Two requests running this at the same moment can't both take the last copy: the condition and the change happen as one operation on the document. This is the document version of `UPDATE … WHERE copies > 0` (**SQL 12**). Embedding helps here: if a member's open loans live in the member document, "add a loan and bump the count" is one atomic update.
+
+## Multi-document transactions
+
+When a change really must touch several documents or collections:
+
+```js
+const session = db.getMongo().startSession();
+session.withTransaction(() => {
+  const books = session.getDatabase("library").books;
+  const loans = session.getDatabase("library").loans;
+  const r = books.updateOne({ _id: 7, copies: { $gt: 0 } }, { $inc: { copies: -1 } });
+  if (r.matchedCount === 0) throw new Error("No copy available");   // aborts the transaction
+  loans.insertOne({ book: { id: 7 }, member: { id: 6 }, loaned: new Date(), returned: null });
+}, { writeConcern: { w: "majority" }, readConcern: { level: "snapshot" } });
+session.endSession();
+```
+
+In Node:
+
+```js
+await client.withSession(async (session) => {
+  await session.withTransaction(async () => {
+    const r = await books.updateOne({ _id: 7, copies: { $gt: 0 } }, { $inc: { copies: -1 } }, { session });
+    if (r.matchedCount === 0) throw new Error("No copy available");
+    await loans.insertOne({ book: { id: 7 }, member: { id: 6 }, loaned: new Date() }, { session });
+  });
+});
+```
+
+`withTransaction` retries the whole function on transient errors (a write conflict, a failover), so the function must be safe to run again. Rules: transactions need a replica set or sharded cluster (a single `mongod` must run as a one-member replica set), they default to a 60-second limit, and long ones hold resources. Pass the `session` to every operation inside, or that operation runs outside the transaction.
+
+## Write concern: when is a write "done"?
+
+| `w` | Acknowledged when | Risk |
+|---|---|---|
+| `0` | sent, no reply | you never know if it worked |
+| `1` | the primary has it | lost if the primary dies before copying it |
+| `"majority"` (default since 5.0) | most members have it | survives failover |
+
+Add `j: true` to wait for the on-disk journal (**Internals 9**). `wtimeout` stops waiting forever if members are down.
+
+## Read concern: what may a read see?
+
+- `"local"` (default): the newest data on the member you read from, even if it could still be rolled back after a failover.
+- `"majority"`: only data a majority has, which can't be rolled back.
+- `"snapshot"`: in a transaction, one consistent point in time for every read.
+- `"linearizable"`: reflects every majority write acknowledged before the read started; slow.
+
+## Read preference: which member answers?
+
+`primary` (default), `primaryPreferred`, `secondary`, `secondaryPreferred`, `nearest`. Reading from secondaries spreads load and serves nearby regions, but secondaries can lag (**MongoDB 10**): a user might not see the change they just made. Causally consistent sessions fix "read your own writes" within one session.
+
+<Callout kind="warn" title="Don't reach for transactions first">
+A design where every request needs a transaction across five collections is usually a relational model in disguise. Re-shape the documents so the common change is one atomic update, and keep transactions for the genuinely cross-document moments, like moving money between two accounts.
+</Callout>
+
+## Try it
+
+The playground can't run server sessions, but it runs the atomic pattern. Book 2 has one copy. Run it: the second request finds nothing to take.
+
+<Mongo title="The last copy" code={`const first  = db.books.updateOne({ _id: 2, copies: { $gt: 0 } }, { $inc: { copies: -1 } });
+const second = db.books.updateOne({ _id: 2, copies: { $gt: 0 } }, { $inc: { copies: -1 } });
+print("first request matched", first.matchedCount, "· second request matched", second.matchedCount);
+db.books.findOne({ _id: 2 }, { title: 1, copies: 1 })`} />
+
+## Challenges
+
+<MongoCh ask="Book 6 has one copy. Two requests each try to lend it. Write both updates so the copies can never go below 0 (one condition in the filter). The check reads book 6." sol={`db.books.updateOne({ _id: 6, copies: { $gt: 0 } }, { $inc: { copies: -1 } });
+db.books.updateOne({ _id: 6, copies: { $gt: 0 } }, { $inc: { copies: -1 } })`} check={`db.books.findOne({ _id: 6 }, { copies: 1 })`} start={`db.books.updateOne({ _id: 6 }, { $inc: { copies: -1 } });
+db.books.updateOne({ _id: 6 }, { $inc: { copies: -1 } })`} />
+
+<MongoCh ask="Make a refund safe to retry: give member 6 a credit of 50 only if request 'r-42' isn't already in their requests array, recording it in the same update. Run the update twice, as a retry would. The check reads member 6." sol={`const refund = () => db.members.updateOne({ _id: 6, requests: { $ne: "r-42" } }, { $inc: { credit: 50 }, $push: { requests: "r-42" } });
+refund();
+refund()`} check={`db.members.findOne({ _id: 6 }, { credit: 1, requests: 1 })`} start={`const refund = () => db.members.updateOne({ _id: 6 }, { $inc: { credit: 50 }, $push: { requests: "r-42" } });
+refund();
+refund()`} />
+
+<MongoCh ask="Embed open loans so lending is one atomic write: in one update to member 6, push { book: 7, loaned: ISODate('2026-12-22') } onto an outNow array and add 1 to outCount. The check reads member 6." sol={`db.members.updateOne({ _id: 6 }, { $push: { outNow: { book: 7, loaned: ISODate("2026-12-22") } }, $inc: { outCount: 1 } })`} check={`db.members.findOne({ _id: 6 }, { outNow: 1, outCount: 1 })`} start={`db.members.updateOne({ _id: 6 }, { $push: { outNow: { book: 7, loaned: ISODate("2026-12-22") } } })`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["An update sets three fields and pushes to an array in one document. Can another reader see only some of the changes?", ["Yes", "No: a single-document write is atomic", "Only on secondaries", "Only without a transaction"], 1, "Single-document atomicity has always been guaranteed."],
+  ["What do multi-document transactions require?", ["Nothing", "A replica set or sharded cluster", "MongoDB Atlas", "A unique index"], 1, "A standalone mongod can run as a single-member replica set for development."],
+  ["Why must the function passed to withTransaction be safe to run twice?", ["It always runs twice", "withTransaction retries it on transient errors such as write conflicts or failovers", "Transactions are not atomic", "To warm the cache"], 1, "Avoid side effects like sending emails inside it."],
+  ["With w: 1, when could an acknowledged write be lost?", ["Never", "If the primary fails before secondaries copy it", "When the disk is full", "After 60 seconds"], 1, "w: 'majority' (the default since 5.0) waits until most members have it."],
+  ["A user updates their profile, then the page reloads from a secondary and shows the old value. Why?", ["A bug in the driver", "The secondary hadn't replicated the write yet (replication lag)", "The write failed", "Read concern was majority"], 1, "Read from the primary, or use a causally consistent session, for read-your-own-writes."],
+]} />
+
+## Exercises
+
+### 1. Transfer between accounts
+
+Write the mongosh transaction that moves 100 from account A to account B, failing if A has less than 100.
+
+<details>
+<summary>Show the answer</summary>
+
+```js
+session.withTransaction(() => {
+  const acc = session.getDatabase("bank").accounts;
+  const r = acc.updateOne({ _id: "A", balance: { $gte: 100 } }, { $inc: { balance: -100 } });
+  if (r.matchedCount === 0) throw new Error("Insufficient funds");
+  acc.updateOne({ _id: "B" }, { $inc: { balance: 100 } });
+});
+```
+
+</details>
+
+### 2. Transaction or not?
+
+Adding a comment to a post and incrementing the post's `commentCount`, with comments embedded as the newest 20 in the post. Transaction needed?
+
+<details>
+<summary>Show the answer</summary>
+
+Not for the post itself: `$push` the comment (with `$slice: -20`) and `$inc` the count in one update to the post. If every comment is also inserted into a separate `comments` collection, that's two documents; a transaction makes them consistent, or you accept a tiny window and repair with a periodic job.
+
+</details>
+
+### 3. Pick the settings
+
+A payment record must never be lost, even in a failover. Which write concern? And for an analytics page that can be a few seconds stale?
+
+<details>
+<summary>Show the answer</summary>
+
+Payments: `{ w: "majority", j: true }`. Analytics: read preference `secondaryPreferred` with read concern `local`, which takes load off the primary and tolerates lag.
+
+</details>
+
+## Build: a checkout that updates two collections safely
+
+Start MongoDB as a one-member replica set in Docker (`mongod --replSet rs0`, then `rs.initiate()`). Write a small Node or Python script that lends a book inside a transaction (decrement `copies`, insert a loan), and a second script that runs 20 lending attempts at the same time on a book with 3 copies. Confirm exactly 3 succeed, `copies` ends at 0 and there are exactly 3 new loans.

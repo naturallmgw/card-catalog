@@ -3,12 +3,22 @@ layout: ../../layouts/Lesson.astro
 title: "The aggregation pipeline"
 track: m
 module: m6
-meta: "about 40 minutes · MongoDB 5 and later · live playground"
+meta: "about 50 minutes · MongoDB 5 and later · stage-by-stage viewer · live shell · 5 challenges · 5-question quiz · 3 exercises"
 lede: "find() can filter and sort, but it can't count, total, regroup or reshape. For that MongoDB has the aggregation pipeline: a list of stages that documents flow through one after another, like an assembly line. It is MongoDB's answer to GROUP BY, and much more."
-next:
-  href: lessons/btree/
-  label: "Next sample lesson: how a B-tree index works"
 ---
+import Fig from '../../components/Fig.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="m6-pipeline" wide caption="Fifteen loans go in. $match keeps the 8 that were returned, $group makes one document per genre, $sort orders them and $project tidies the fields. Each stage only sees what the stage before it passed on." />
+
+Three ideas carry this lesson:
+
+1. **A pipeline is a list of stages**, and documents flow through them in order, like an assembly line.
+2. **`$group` is MongoDB's GROUP BY:** an `_id` to group by, and accumulators such as `$sum` and `$avg` for everything else.
+3. **The pipeline is written in the order it runs**, which makes it easier to read than SQL once you're used to it.
 
 ## An assembly line for documents
 
@@ -156,7 +166,13 @@ Same idea, written in the order it runs. SQL is written `SELECT` first but runs 
 
 ## Check yourself
 
-<div class="quiz" data-q="aggregation"></div>
+<Quiz q={[
+  ["What does $group need in every stage?", ["A $sum", "An _id field", "A $match before it", "An index"], 1, "_id says what to group by. Use a field path such as \"$book.genre\", an expression, or null to put every document in one group."],
+  ["Where should $match usually go?", ["As early as possible", "Always last", "Right after $group", "It doesn't matter"], 0, "Filtering early means every later stage handles fewer documents, and a $match at the very start can use an index. A $match after $group works too, but then it filters the groups, like HAVING in SQL."],
+  ["A book has tags: ['classic', 'romance', 'humour']. How many documents come out of { $unwind: '$tags' } for that book?", ["1", "3", "0", "It depends on $group"], 1, "$unwind makes one copy of the document per array element, each with tags set to a single value. A document with an empty or missing array produces none, unless you set preserveNullAndEmptyArrays."],
+  ["Which SQL clause does $project correspond to most closely?", ["WHERE", "GROUP BY", "The column list after SELECT", "ORDER BY"], 2, "$project picks, renames and computes fields, just like the expressions you list after SELECT."],
+  ["What is \"$member.city\" inside a $group stage?", ["A string literal", "A path: the city field inside the member field", "A variable you must declare", "An operator"], 1, "A string that starts with $ is a field path. Dots reach into embedded documents, which is why loans can group by the member's city without a join."],
+]} />
 
 ## Challenges
 
@@ -168,4 +184,77 @@ Each challenge runs on a fresh copy of the data. Field names matter here, becaus
 <div class="mongoch" data-c="a4"></div>
 <div class="mongoch" data-c="a5"></div>
 
-<div class="callout"><p class="ct">About this playground</p><p>The shell runs on <a href="https://github.com/kofrasa/mingo">Mingo</a>, a JavaScript implementation of MongoDB's query and aggregation language. It covers everything in this lesson, but it is not a real server: there are no indexes, transactions or explain plans here. For those, use a free MongoDB Atlas cluster or a local install (Basics 6).</p></div>
+<Callout kind="note" title="About this playground">
+The shell runs on <a href="https://github.com/kofrasa/mingo">Mingo</a>, a JavaScript implementation of MongoDB's query and aggregation language. It covers everything in this lesson, but it is not a real server: indexes and explain plans are simulated, and transactions aren't available. For those, use a free MongoDB Atlas cluster or a local install (<strong>Basics 6</strong>).
+</Callout>
+
+## Exercises
+
+### 1. Busiest month
+
+Count loans per month of `loaned`, busiest first. What does the result look like?
+
+<details>
+<summary>Show the answer</summary>
+
+```js
+db.loans.aggregate([
+  { $group: { _id: { $month: "$loaned" }, loans: { $sum: 1 } } },
+  { $sort: { loans: -1, _id: 1 } }
+])
+// [ { _id: 11, loans: 6 }, { _id: 9, loans: 4 }, { _id: 10, loans: 4 }, { _id: 12, loans: 1 } ]
+```
+
+November was busiest. Add `$year` to the `_id` (`{ y: { $year: "$loaned" }, m: { $month: "$loaned" } }`) once the data spans more than one year.
+
+</details>
+
+### 2. Translate to SQL
+
+```js
+db.books.aggregate([
+  { $match: { year: { $gte: 1900 } } },
+  { $group: { _id: "$genre", books: { $sum: 1 }, newest: { $max: "$year" } } },
+  { $match: { books: { $gte: 2 } } },
+  { $sort: { _id: 1 } }
+])
+```
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT genre AS _id, COUNT(*) AS books, MAX(year) AS newest
+FROM books
+WHERE year >= 1900
+GROUP BY genre
+HAVING COUNT(*) >= 2
+ORDER BY genre;
+```
+
+The first `$match` is WHERE; the one after `$group` is HAVING.
+
+</details>
+
+### 3. Tags per genre
+
+For each genre, list the distinct tags its books carry, sorted by genre.
+
+<details>
+<summary>Show the answer</summary>
+
+```js
+db.books.aggregate([
+  { $unwind: "$tags" },
+  { $group: { _id: "$genre", tags: { $addToSet: "$tags" } } },
+  { $sort: { _id: 1 } }
+])
+```
+
+`$addToSet` keeps each tag once per genre; `$push` would repeat tags shared by several books.
+
+</details>
+
+## Build: loan statistics per genre and per member
+
+On your own MongoDB library, write three pipelines: loans per genre with the average days out, each member's number of loans and the titles they borrowed, and the five most borrowed books. Then write the same three reports in SQL against the relational library and compare which version is easier to read for each.
