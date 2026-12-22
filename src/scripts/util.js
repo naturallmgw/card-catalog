@@ -11,3 +11,4 @@ export function editorKeys(ta, run) {
     }
   });
 }
+export const chNum = (el) => [...document.querySelectorAll('.sqlch, .mongoch, .redisch, .jsch')].indexOf(el) + 1;

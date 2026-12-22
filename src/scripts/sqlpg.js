@@ -3,7 +3,7 @@
 import initSqlJs from 'sql.js';
 import wasmUrl from 'sql.js/dist/sql-wasm-browser.wasm?url';
 import { SQL_SETUP, EXTRA } from './library.js';
-import { $, $$, esc, editorKeys } from './util.js';
+import { $, $$, esc, editorKeys, chNum } from './util.js';
 
 let sqlPromise;
 const getSQL = () => (sqlPromise ||= initSqlJs({ locateFile: () => wasmUrl }));
@@ -120,7 +120,7 @@ $$('.sqlch').forEach(async (el, n) => {
   if (!c) return;
   c.opts ||= { extra: c.extra };
   el.classList.add('chal');
-  el.innerHTML = `<div class="ch-h"><p>${esc(c.ask)}</p><span class="cn">Challenge ${esc(el.dataset.n || n + 1)}</span><span class="st">SOLVED</span></div>
+  el.innerHTML = `<div class="ch-h"><p>${esc(c.ask)}</p><span class="cn">Challenge ${esc(el.dataset.n || chNum(el))}</span><span class="st">SOLVED</span></div>
 <div class="pg-ed"><textarea spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Your query"></textarea></div>
 <div class="pg-bar"><button type="button" class="tool go run">${c.last ? 'Run ▸' : 'Run and check ▸'}</button><button type="button" class="tool sol">Show an answer</button><button type="button" class="tool rs">Start over</button><span class="hint">Ctrl + Enter</span></div>
 <p class="verdict" aria-live="polite"></p><div class="pg-out res"></div>`;

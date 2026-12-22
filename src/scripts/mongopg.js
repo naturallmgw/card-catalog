@@ -2,7 +2,7 @@
 // Queries run on the Mingo library, which implements MongoDB's query and aggregation language in JavaScript.
 import { find, aggregate, updateOne, updateMany } from 'mingo';
 import { mongoCollections } from './library.js';
-import { $, $$, esc, editorKeys } from './util.js';
+import { $, $$, esc, editorKeys, chNum } from './util.js';
 
 // ---------- printing documents the way mongosh does ----------
 const pad = (n) => '  '.repeat(n);
@@ -229,7 +229,7 @@ $$('.mongoch').forEach((el, n) => {
   const freshC = () => { const x = fresh(); if (c.setup) evaluate(makeDb(x), c.setup); return x; };
   const result = (code) => { const db = makeDb(freshC()); const r = evaluate(db, code); return c.check ? evaluate(db, c.check).value : r.value; };
   el.classList.add('chal');
-  el.innerHTML = `<div class="ch-h"><p>${esc(c.ask)}</p><span class="cn">Challenge ${esc(el.dataset.n || n + 1)}</span><span class="st">SOLVED</span></div>
+  el.innerHTML = `<div class="ch-h"><p>${esc(c.ask)}</p><span class="cn">Challenge ${esc(el.dataset.n || chNum(el))}</span><span class="st">SOLVED</span></div>
 <div class="pg-ed"><textarea spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Your query"></textarea></div>
 <div class="pg-bar"><button type="button" class="tool go run">Run and check ▸</button><button type="button" class="tool sol">Show an answer</button><button type="button" class="tool rs">Start over</button><span class="hint">Ctrl + Enter</span></div>
 <p class="verdict" aria-live="polite"></p><div class="mg-out res"></div>`;

@@ -1,6 +1,6 @@
 // Redis playgrounds (.redispg) and auto-checked challenges (.redisch), on the MiniRedis engine.
 import { MiniRedis, runScript } from './redis-engine.js';
-import { $, $$, esc, editorKeys } from './util.js';
+import { $, $$, esc, editorKeys, chNum } from './util.js';
 
 const fresh = (setup) => { const db = new MiniRedis(); if (setup) runScript(db, setup); return db; };
 const show = (res) => res.map((r) => `<div class="rl"><span class="rp">&gt; ${esc(r.cmd)}</span>\n<span class="${r.err ? 'err' : 'ro'}">${esc(r.out)}</span></div>`).join('');
@@ -33,7 +33,7 @@ $$('.redisch').forEach((el, n) => {
   const result = (code) => { const db = fresh(c.setup); const r = runScript(db, code); return c.check ? runScript(db, c.check) : r.slice(-1); };
   const text = (res) => res.map((r) => r.out).join('\n');
   el.classList.add('chal');
-  el.innerHTML = `<div class="ch-h"><p>${esc(c.ask)}</p><span class="cn">Challenge ${n + 1}</span><span class="st">SOLVED</span></div>
+  el.innerHTML = `<div class="ch-h"><p>${esc(c.ask)}</p><span class="cn">Challenge ${chNum(el)}</span><span class="st">SOLVED</span></div>
 <div class="pg-ed"><textarea spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Your commands"></textarea></div>
 <div class="pg-bar"><button type="button" class="tool go run">Run and check ▸</button><button type="button" class="tool sol">Show an answer</button><button type="button" class="tool rs">Start over</button><span class="hint">Ctrl + Enter</span></div>
 <p class="verdict" aria-live="polite"></p><div class="mg-out res"></div>`;

@@ -1,6 +1,6 @@
 // JavaScript labs (.jslab) and auto-checked JS challenges (.jsch) for the internals lessons.
 // Code runs in a Web Worker with a time limit, so an endless loop can't freeze the page.
-import { $, $$, esc, editorKeys } from './util.js';
+import { $, $$, esc, editorKeys, chNum } from './util.js';
 
 const WORKER = `
 const fmt = (v) => typeof v === 'string' ? v : (() => { try { return JSON.stringify(v, (k, x) => x instanceof Map ? Object.fromEntries(x) : x instanceof Set ? [...x] : x); } catch (e) { return String(v); } })();
@@ -47,7 +47,7 @@ $$('.jslab').forEach((el) => {
 $$('.jsch').forEach((el, n) => {
   const c = el.dataset;
   el.classList.add('chal');
-  el.innerHTML = `<div class="ch-h"><p>${esc(c.ask)}</p><span class="cn">Challenge ${n + 1}</span><span class="st">SOLVED</span></div>
+  el.innerHTML = `<div class="ch-h"><p>${esc(c.ask)}</p><span class="cn">Challenge ${chNum(el)}</span><span class="st">SOLVED</span></div>
 <div class="pg-ed"><textarea spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Your code"></textarea></div>
 <div class="pg-bar"><button type="button" class="tool go run">Run and check ▸</button><button type="button" class="tool sol">Show an answer</button><button type="button" class="tool rs">Start over</button><span class="hint">Ctrl + Enter</span></div>
 <p class="verdict" aria-live="polite"></p><div class="mg-out res"></div>`;
