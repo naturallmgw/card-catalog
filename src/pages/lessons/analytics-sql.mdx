@@ -1,0 +1,190 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Analytics SQL"
+track: d
+module: d10
+meta: "about 55 minutes · OLTP versus OLAP, star schemas, ROLLUP, CUBE and GROUPING SETS, column stores · star-schema playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "The database that runs the library desk is built for small, fast writes. Questions like 'loans per genre per month for three years' want something else: a star schema of facts and dimensions, grouping with subtotals, and often a column store. Learn the shape of an analytics database and build a small warehouse for the library."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const STAR = `CREATE TABLE dim_book (book_key INTEGER PRIMARY KEY, title TEXT, genre TEXT, author TEXT, country TEXT);
+INSERT INTO dim_book SELECT b.id, b.title, b.genre, COALESCE(a.name, 'Unknown'), COALESCE(a.country, 'Unknown')
+FROM books b LEFT JOIN authors a ON a.id = b.author_id;
+CREATE TABLE dim_member (member_key INTEGER PRIMARY KEY, name TEXT, city TEXT, joined_year INTEGER);
+INSERT INTO dim_member SELECT id, name, city, CAST(substr(joined, 1, 4) AS INTEGER) FROM members;
+CREATE TABLE dim_date (date_key TEXT PRIMARY KEY, year INTEGER, month INTEGER, month_name TEXT, weekday TEXT);
+WITH RECURSIVE d(day) AS (SELECT '2026-09-01' UNION ALL SELECT date(day, '+1 day') FROM d WHERE day < '2026-12-31')
+INSERT INTO dim_date SELECT day, CAST(strftime('%Y', day) AS INTEGER), CAST(strftime('%m', day) AS INTEGER),
+  CASE strftime('%m', day) WHEN '09' THEN 'Sep' WHEN '10' THEN 'Oct' WHEN '11' THEN 'Nov' ELSE 'Dec' END,
+  CASE strftime('%w', day) WHEN '0' THEN 'Sun' WHEN '1' THEN 'Mon' WHEN '2' THEN 'Tue' WHEN '3' THEN 'Wed'
+    WHEN '4' THEN 'Thu' WHEN '5' THEN 'Fri' ELSE 'Sat' END FROM d;
+CREATE TABLE fact_loans (loan_id INTEGER PRIMARY KEY, date_key TEXT REFERENCES dim_date, book_key INTEGER REFERENCES dim_book,
+  member_key INTEGER REFERENCES dim_member, days_out INTEGER, returned_flag INTEGER);
+INSERT INTO fact_loans SELECT id, loaned, book_id, member_id,
+  CAST(julianday(COALESCE(returned, '2026-12-22')) - julianday(loaned) AS INTEGER), returned IS NOT NULL FROM loans;`;
+
+## The picture
+
+<Fig name="d10-star" wide caption="A star schema: one fact table of events (loans) in the middle, with numbers to add up, and dimension tables around it (date, book, member) that describe each event and give you things to group by." />
+
+Three ideas carry this lesson:
+
+1. **OLTP and OLAP are different jobs.** Transactions touch a few rows by key; analytics reads millions of rows and a few columns.
+2. **Star schemas trade normalisation for simple, fast reporting.** Facts hold measures and keys; dimensions hold descriptions.
+3. **Column stores read only the columns a query uses**, which is why analytics databases can scan billions of rows quickly.
+
+## OLTP versus OLAP
+
+| | OLTP (the library desk) | OLAP (the reports) |
+|---|---|---|
+| Typical query | lend book 7 to member 3 | loans per genre per month, three years |
+| Rows touched | a few, by key | millions |
+| Columns used | most of the row | a few |
+| Writes | constant, small | bulk loads, often nightly |
+| Schema | normalised (**Foundations 5**) | star or snowflake, denormalised on purpose |
+| Engines | MySQL, PostgreSQL | DuckDB, ClickHouse, BigQuery, Snowflake, Redshift |
+
+Run heavy reports on the OLTP database and you slow the desk. So data is copied out by ETL or ELT jobs (extract, transform, load) into a warehouse.
+
+## Facts and dimensions
+
+- A **fact table** records events at a chosen *grain*: one row per loan. It holds **measures** (numbers you add: `days_out`, `amount`) and **foreign keys** to dimensions.
+- A **dimension table** describes the who, what, when and where: `dim_book` (title, genre, author, country), `dim_member` (city, joined year), `dim_date` (year, month, weekday, holiday flag).
+
+The date dimension feels odd at first: a table with one row per day. It means "loans on weekends" or "by fiscal quarter" is a simple join and filter, with no date maths in every report.
+
+Copying the author's name and country into `dim_book` breaks third normal form on purpose: reports join fewer tables, and the warehouse isn't where edits happen. A **snowflake schema** normalises dimensions again (book → author → country tables); it saves space and costs joins.
+
+**Slowly changing dimensions:** when a member moves city, do old loans count for the old city or the new one? Type 1 overwrites (history lost); type 2 adds a new dimension row with valid-from and valid-to dates, so each fact points at the version that was true then.
+
+## Subtotals: ROLLUP, CUBE and GROUPING SETS
+
+Reports want totals and subtotals together. Standard SQL can do it in one pass:
+
+```sql
+-- PostgreSQL (MySQL: GROUP BY genre, city WITH ROLLUP)
+SELECT b.genre, m.city, COUNT(*) AS loans
+FROM fact_loans f JOIN dim_book b USING (book_key) JOIN dim_member m USING (member_key)
+GROUP BY ROLLUP (b.genre, m.city)
+ORDER BY b.genre, m.city;
+```
+
+| Grouping | Produces |
+|---|---|
+| `ROLLUP (genre, city)` | (genre, city), (genre), () : each genre's subtotal and a grand total |
+| `CUBE (genre, city)` | every combination: also (city) alone |
+| `GROUPING SETS ((genre), (city), ())` | exactly the groups you list |
+
+Subtotal rows show NULL in the rolled-up columns. `GROUPING(city)` returns 1 for those, so you can label them `'All cities'` and tell them apart from a real NULL city.
+
+SQLite has none of these, so in the playground we build them with `UNION ALL`, which is exactly what they mean.
+
+## Column stores
+
+A row store keeps each row's values together on a page: great for "fetch loan 16". A column store keeps each column together: `genre` for a billion rows sits in one compressed run. A query that uses three of forty columns reads three columns' worth of data, compresses well (repeated values), and runs in vectorised batches (**Internals 2, 7**).
+
+- **DuckDB:** an embedded analytics database, "SQLite for analytics". Query Parquet and CSV files directly from Python or the CLI.
+- **ClickHouse:** a server for very large event data, real-time dashboards.
+- **Cloud warehouses:** BigQuery, Snowflake, Redshift; you pay per data scanned or per compute time.
+- PostgreSQL extensions such as Citus columnar or pg_duckdb add column storage to PostgreSQL.
+
+```sql
+-- DuckDB: query a Parquet export without loading it
+SELECT genre, COUNT(*) FROM 'loans.parquet' GROUP BY ALL ORDER BY 2 DESC;
+```
+
+<Callout kind="tip" title="Start simple">
+For one small app, a read replica (<strong>Internals 12</strong>) plus a few materialised views is often enough. Reach for a warehouse when reports slow down production, or when you combine data from several systems.
+</Callout>
+
+## Try it
+
+The playground builds a small star schema from the library: `fact_loans` (one row per loan, with `days_out` and `returned_flag`), `dim_book`, `dim_member` and `dim_date`. The query imitates `GROUP BY ROLLUP (genre, city)`.
+
+<Sql title="A rollup by hand" setup={STAR} sql={`SELECT b.genre, m.city, COUNT(*) AS loans
+FROM fact_loans f JOIN dim_book b USING (book_key) JOIN dim_member m USING (member_key)
+GROUP BY b.genre, m.city
+UNION ALL
+SELECT b.genre, 'All cities', COUNT(*)
+FROM fact_loans f JOIN dim_book b USING (book_key) GROUP BY b.genre
+UNION ALL
+SELECT 'All genres', 'All cities', COUNT(*) FROM fact_loans
+ORDER BY 1, 2;`} />
+
+## Challenges
+
+<SqlCh setup={STAR} ask="Loans per month, using dim_date: show month_name and loans, in calendar order (by month number)." sol={`SELECT d.month_name, COUNT(*) AS loans
+FROM fact_loans f JOIN dim_date d USING (date_key)
+GROUP BY d.month, d.month_name ORDER BY d.month;`} ordered start={`SELECT date_key, COUNT(*) FROM fact_loans GROUP BY date_key;`} />
+
+<SqlCh setup={STAR} ask="Average days out per author country, rounded to 1 decimal, highest first. Columns: country, avg_days." sol={`SELECT b.country, ROUND(AVG(f.days_out), 1) AS avg_days
+FROM fact_loans f JOIN dim_book b USING (book_key)
+GROUP BY b.country ORDER BY avg_days DESC;`} ordered start={`SELECT b.country, AVG(f.days_out)
+FROM fact_loans f JOIN dim_book b USING (book_key) GROUP BY b.country;`} />
+
+<SqlCh setup={STAR} ask="Imitate GROUPING SETS ((weekday), ()): loans per weekday from dim_date, plus one grand-total row labelled 'All days'. Columns: weekday, loans." sol={`SELECT d.weekday, COUNT(*) AS loans FROM fact_loans f JOIN dim_date d USING (date_key) GROUP BY d.weekday
+UNION ALL
+SELECT 'All days', COUNT(*) FROM fact_loans;`} start={`SELECT d.weekday, COUNT(*) AS loans FROM fact_loans f JOIN dim_date d USING (date_key) GROUP BY d.weekday;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What does a fact table hold?", ["Descriptions such as titles and cities", "Events at a chosen grain, with numeric measures and keys to dimensions", "Only dates", "User accounts"], 1, "Dimensions describe; facts record what happened and how much."],
+  ["Why is a star schema deliberately denormalised?", ["To save disk", "So reports need fewer joins and are simpler and faster to write", "Because warehouses don't support foreign keys", "To allow edits"], 1, "Warehouses are read far more than written, so the trade favours reading."],
+  ["GROUP BY ROLLUP (genre, city) returns which groupings?", ["Only (genre, city)", "(genre, city), (genre) and the grand total ()", "Every combination including (city)", "Only the grand total"], 1, "ROLLUP removes columns from the right one at a time. CUBE gives every combination."],
+  ["Why does a column store answer 'loans per genre' over a billion rows quickly?", ["It caches every query", "It reads only the needed columns, compressed, in batches", "It skips rows at random", "It uses more indexes"], 1, "A row store would read every column of every row."],
+  ["A member moves from Dhaka to Sylhet. With a type 2 slowly changing dimension, what happens?", ["The city is overwritten", "A new dimension row is added with valid dates; old facts keep pointing at the Dhaka version", "The member is deleted", "Facts are updated"], 1, "Type 2 keeps history, so last year's report still says Dhaka."],
+]} />
+
+## Exercises
+
+### 1. Choose the grain
+
+A shop wants reports on sales. Name the fact table's grain, two measures and three dimensions.
+
+<details>
+<summary>Show the answer</summary>
+
+Grain: one row per item on an order line. Measures: quantity, amount (and perhaps discount). Dimensions: date, product, customer, and store or channel. Choosing the finest grain you'll need keeps every later report possible.
+
+</details>
+
+### 2. CUBE
+
+Write the PostgreSQL query for loans by genre and city with every subtotal, labelling subtotal rows with `GROUPING`.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT CASE WHEN GROUPING(b.genre) = 1 THEN 'All genres' ELSE b.genre END AS genre,
+       CASE WHEN GROUPING(m.city)  = 1 THEN 'All cities' ELSE m.city  END AS city,
+       COUNT(*) AS loans
+FROM fact_loans f
+JOIN dim_book b USING (book_key)
+JOIN dim_member m USING (member_key)
+GROUP BY CUBE (b.genre, m.city)
+ORDER BY 1, 2;
+```
+
+</details>
+
+### 3. Where should this report run?
+
+A dashboard of "loans in the last hour" refreshes every minute for library staff. Warehouse loaded nightly, or the production database?
+
+<details>
+<summary>Show the answer</summary>
+
+Not the nightly warehouse: its data is up to a day old. Use a read replica or the production database with an index on `loaned`; the query touches few rows. Real-time analytics at large scale is where streaming into ClickHouse or similar comes in.
+
+</details>
+
+## Build: a small reporting warehouse for the library
+
+Install DuckDB. Export the library's tables from MySQL or PostgreSQL to Parquet or CSV, build `fact_loans`, `dim_book`, `dim_member` and `dim_date` with SQL in DuckDB, and write five reports: loans per month, per genre with ROLLUP, busiest weekday, average days out per author country, and members who borrowed from three or more genres.

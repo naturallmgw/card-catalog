@@ -1,0 +1,209 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Users, roles and privileges"
+track: d
+module: d3
+meta: "about 45 minutes · MySQL and PostgreSQL commands · playground with views as a permission tool · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Who may read which table, and who may change it? Learn CREATE USER and roles, GRANT and REVOKE, the rule of least privilege for application accounts, and PostgreSQL's row-level security, which lets the database itself hide rows a user shouldn't see."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="d3-roles" wide caption="Privileges are granted to roles, and roles are granted to users. The reporting user can only read; the app user can read and write the tables it needs, and nothing else." />
+
+Three ideas carry this lesson:
+
+1. **A database checks every statement against the user's privileges.** No privilege, no query, whatever the app intended.
+2. **Grant to roles, then give roles to people and apps.** Changing what "reporting" may do is then one statement, not twenty.
+3. **Least privilege:** each account gets only what its job needs. An app that can't `DROP TABLE` can't be tricked into dropping one.
+
+## Users and roles
+
+In **PostgreSQL** users and groups are both *roles*. A role with `LOGIN` is what we'd call a user.
+
+```sql
+CREATE ROLE reporting;                              -- a group, no login
+CREATE ROLE ana LOGIN PASSWORD 'change-me';         -- a person
+GRANT reporting TO ana;                             -- ana inherits reporting's privileges
+```
+
+**MySQL** has users identified by name *and* host, and (since 8.0) roles:
+
+```sql
+CREATE USER 'ana'@'%' IDENTIFIED BY 'change-me';    -- % = from any host
+CREATE ROLE 'reporting';
+GRANT 'reporting' TO 'ana'@'%';
+SET DEFAULT ROLE 'reporting' TO 'ana'@'%';          -- roles are off at login unless set as default
+```
+
+`'ana'@'localhost'` and `'ana'@'%'` are two different accounts in MySQL. That surprises everyone once.
+
+## GRANT and REVOKE
+
+```sql
+-- PostgreSQL
+GRANT CONNECT ON DATABASE library TO reporting;
+GRANT USAGE ON SCHEMA public TO reporting;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO reporting;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO reporting;  -- future tables too
+
+-- MySQL
+GRANT SELECT ON library.* TO 'reporting';
+
+-- both
+REVOKE SELECT ON members FROM reporting;
+```
+
+Privileges come in levels: server or cluster, database, schema, table, column. Columns too:
+
+```sql
+GRANT SELECT (id, city, joined) ON members TO reporting;   -- no names
+```
+
+| Privilege | Lets you |
+|---|---|
+| `SELECT` | read rows |
+| `INSERT`, `UPDATE`, `DELETE` | change rows |
+| `REFERENCES` | create a foreign key pointing at the table |
+| `CREATE` | create objects in a schema or database |
+| `EXECUTE` | call a function or procedure |
+| `ALL` | everything at that level (avoid for apps) |
+
+Check what you have with `\dp` in psql or `SHOW GRANTS FOR 'ana'@'%';` in MySQL.
+
+## Least privilege for an app
+
+A typical split:
+
+- **Owner or migration user:** owns the schema, runs migrations. Used by the deploy pipeline, not the running app.
+- **App user:** `SELECT, INSERT, UPDATE, DELETE` on the app's tables, `USAGE` on sequences. No `CREATE`, no `DROP`, no `GRANT`.
+- **Reporting user:** `SELECT` only, often on views that leave out personal data.
+- **Superuser:** for the database admin, never in an app's connection string.
+
+<Callout kind="warn" title="The root connection string">
+Many tutorials connect the app as <code>root</code> or <code>postgres</code>. Then any SQL injection (Practice 2) can read every database on the server, create users and drop tables. A narrow app user turns a disaster into a contained bug.
+</Callout>
+
+## Views as a permission tool
+
+Grant `SELECT` on a view, not on the table, and users see only the columns and rows the view exposes:
+
+```sql
+CREATE VIEW member_stats AS
+SELECT id, city, joined FROM members;      -- no names
+GRANT SELECT ON member_stats TO reporting;
+```
+
+## Row-level security in PostgreSQL
+
+Row-level security (RLS) attaches a filter to the table itself, so every query by a given role is filtered, however it's written:
+
+```sql
+ALTER TABLE loans ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY own_loans ON loans
+  FOR SELECT
+  USING (member_id = current_setting('app.member_id')::bigint);
+
+-- the app sets the member for this connection or transaction:
+SET app.member_id = '3';
+SELECT * FROM loans;     -- only member 3's loans, even with no WHERE
+```
+
+Policies can differ for `SELECT`, `INSERT`, `UPDATE` and `DELETE` (`WITH CHECK` validates new rows). Table owners and superusers skip RLS unless you `ALTER TABLE … FORCE ROW LEVEL SECURITY`. Supabase builds its whole security model on this feature. MySQL has no RLS; you get close with views and the app.
+
+## Try it
+
+SQLite has no users or GRANT: whoever can open the file can read it. So we practise the idea that carries over to every server: **expose a view, not the table**. Run it, then query `member_stats`.
+
+<Sql title="A view that hides names" sql={`CREATE VIEW member_stats AS
+SELECT id, city, joined FROM members;
+
+SELECT city, COUNT(*) AS members
+FROM member_stats GROUP BY city ORDER BY members DESC;`} />
+
+## Challenges
+
+<SqlCh ask="Create a view named public_loans with only book_id, loaned and returned (no member_id), so reports can count loans without knowing who borrowed. The check reads the view for loans of book 3." sol={`CREATE VIEW public_loans AS SELECT book_id, loaned, returned FROM loans;`} check={`SELECT * FROM public_loans WHERE book_id = 3 ORDER BY loaned;`} start={`CREATE VIEW public_loans AS SELECT * FROM loans;`} />
+
+<SqlCh ask="Imitate a row-level policy: create a view my_loans that shows only member 3's loans (all columns). The check reads it." sol={`CREATE VIEW my_loans AS SELECT * FROM loans WHERE member_id = 3;`} check={`SELECT id, book_id, member_id FROM my_loans ORDER BY id;`} start={`CREATE VIEW my_loans AS SELECT * FROM loans;`} />
+
+<SqlCh ask="Create a view city_counts that reports, for each city, how many members live there and how many loans they made in total, with no names or ids. Columns: city, members, loans." sol={`CREATE VIEW city_counts AS
+SELECT m.city, COUNT(DISTINCT m.id) AS members, COUNT(l.id) AS loans
+FROM members m LEFT JOIN loans l ON l.member_id = m.id
+GROUP BY m.city;`} check={`SELECT * FROM city_counts ORDER BY city;`} start={`CREATE VIEW city_counts AS
+SELECT m.city, COUNT(*) AS members, COUNT(*) AS loans
+FROM members m JOIN loans l ON l.member_id = m.id
+GROUP BY m.city;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["In PostgreSQL, what's the difference between a user and a role?", ["Users can't be granted privileges", "There is none really: a user is a role with LOGIN", "Roles only exist in MySQL", "Roles can't own tables"], 1, "PostgreSQL has only roles. CREATE USER is the same as CREATE ROLE ... LOGIN."],
+  ["Why grant privileges to a role rather than directly to each person?", ["It's faster to run queries", "Changing what a whole group may do becomes one statement", "MySQL requires it", "Roles bypass passwords"], 1, "Grant once to the role; add or remove people from the role as they come and go."],
+  ["Which privileges should a typical web app's database user have?", ["ALL on everything", "SELECT, INSERT, UPDATE and DELETE on its own tables", "Superuser, to run migrations", "Only SELECT"], 1, "Run migrations with a separate owner account. The running app needs only data changes on its tables."],
+  ["With row-level security on loans and a policy USING (member_id = 3), what does SELECT * FROM loans return for that role?", ["All loans", "An error", "Only rows where member_id = 3", "Nothing until you add WHERE"], 2, "The policy acts like a WHERE the database adds to every query by that role."],
+  ["In MySQL, are 'ana'@'localhost' and 'ana'@'%' the same account?", ["Yes", "No, they are two accounts with separate passwords and privileges", "Only on Linux", "Only for root"], 1, "MySQL identifies an account by user name and host together."],
+]} />
+
+## Exercises
+
+### 1. Read-only reporting
+
+Write the PostgreSQL statements that create a `reporting` role, a login `ana` in it, and give it read access to every current and future table in `public`.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+CREATE ROLE reporting;
+CREATE ROLE ana LOGIN PASSWORD 'change-me';
+GRANT reporting TO ana;
+GRANT CONNECT ON DATABASE library TO reporting;
+GRANT USAGE ON SCHEMA public TO reporting;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO reporting;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO reporting;
+```
+
+Without the last line, tables created later aren't readable. Note that default privileges apply to tables created by the role that ran the `ALTER DEFAULT PRIVILEGES`.
+
+</details>
+
+### 2. What's wrong here?
+
+```sql
+GRANT ALL PRIVILEGES ON *.* TO 'app'@'%' WITH GRANT OPTION;
+```
+
+<details>
+<summary>Show the answer</summary>
+
+It gives the app every privilege on every database on the server, from any host, plus the right to grant them to others. Replace with `GRANT SELECT, INSERT, UPDATE, DELETE ON library.* TO 'app'@'10.0.%';` (only the app's database, only from the app servers' network), and no grant option.
+
+</details>
+
+### 3. A policy for writes
+
+Add a PostgreSQL policy so a member can only insert loans for themselves.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+CREATE POLICY own_new_loans ON loans
+  FOR INSERT
+  WITH CHECK (member_id = current_setting('app.member_id')::bigint);
+```
+
+`USING` filters rows that are read or changed; `WITH CHECK` tests new or updated rows and rejects ones that fail.
+
+</details>
+
+## Build: a reporting user and a locked-down app user
+
+On your own PostgreSQL (or MySQL), create a `library_owner` that owns the tables, an `app` user with data rights only, and a `reporting` user that reads a `member_stats` view but not `members`. Connect as each and try `DROP TABLE loans`, `SELECT name FROM members` and `INSERT INTO loans …`. Write down which succeed and why.

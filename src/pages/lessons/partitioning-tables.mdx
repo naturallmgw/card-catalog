@@ -1,0 +1,222 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Partitioning tables"
+track: d
+module: d9
+meta: "about 45 minutes · range, list and hash partitioning in PostgreSQL and MySQL, partition pruning, archiving · playground with yearly partitions · 3 challenges · 5-question quiz · 3 exercises"
+lede: "A table with a billion rows is hard to clean up, back up and vacuum. Partitioning splits one logical table into many physical pieces, usually by date, so queries skip the pieces they don't need and old years can be dropped in a second. Learn how it works in PostgreSQL and MySQL, and when it makes things worse."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const PARTS = `CREATE TABLE loans_y2024 (id INTEGER PRIMARY KEY, book_id INTEGER, member_id INTEGER, loaned TEXT NOT NULL CHECK (loaned >= '2024-01-01' AND loaned < '2025-01-01'));
+CREATE TABLE loans_y2025 (id INTEGER PRIMARY KEY, book_id INTEGER, member_id INTEGER, loaned TEXT NOT NULL CHECK (loaned >= '2025-01-01' AND loaned < '2026-01-01'));
+CREATE TABLE loans_y2026 (id INTEGER PRIMARY KEY, book_id INTEGER, member_id INTEGER, loaned TEXT NOT NULL CHECK (loaned >= '2026-01-01' AND loaned < '2027-01-01'));
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+INSERT INTO loans_y2024 SELECT i, 1 + i % 17, 1 + i % 6, date('2024-01-01', '+' || (i % 366) || ' days') FROM n;
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3500)
+INSERT INTO loans_y2025 SELECT 10000 + i, 1 + i % 17, 1 + i % 6, date('2025-01-01', '+' || (i % 365) || ' days') FROM n;
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000)
+INSERT INTO loans_y2026 SELECT 20000 + i, 1 + i % 17, 1 + i % 6, date('2026-01-01', '+' || (i % 365) || ' days') FROM n;
+CREATE VIEW loan_history AS
+  SELECT * FROM loans_y2024 UNION ALL SELECT * FROM loans_y2025 UNION ALL SELECT * FROM loans_y2026;`;
+
+## The picture
+
+<Fig name="d9-partitions" wide caption="One logical table, loans, made of one partition per year. A query for March 2026 reads only the 2026 partition (pruning). Dropping 2023 removes a whole partition at once instead of deleting millions of rows." />
+
+Three ideas carry this lesson:
+
+1. **A partitioned table is one table to your queries and many tables on disk.** The partition key decides which piece each row lives in.
+2. **Pruning is the speed win:** a query whose WHERE names the partition key skips the other partitions entirely.
+3. **Dropping a partition is the maintenance win:** removing a year is a metadata change, not a slow DELETE that bloats the table.
+
+## Three ways to split
+
+| Kind | Rows go by | Typical use |
+|---|---|---|
+| **Range** | value falls in a range | dates: one partition per month or year |
+| **List** | value is in a list | region or country: `'BD'`, `'IN'`, `'US'` |
+| **Hash** | hash of the key modulo N | spreading writes evenly when there's no natural range |
+
+## PostgreSQL: declarative partitioning
+
+```sql
+CREATE TABLE loans (
+  id        bigint GENERATED ALWAYS AS IDENTITY,
+  book_id   bigint NOT NULL,
+  member_id bigint NOT NULL,
+  loaned    date   NOT NULL,
+  returned  date,
+  PRIMARY KEY (id, loaned)                 -- must include the partition key
+) PARTITION BY RANGE (loaned);
+
+CREATE TABLE loans_2025 PARTITION OF loans FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+CREATE TABLE loans_2026 PARTITION OF loans FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+CREATE TABLE loans_default PARTITION OF loans DEFAULT;   -- catches anything else
+
+CREATE INDEX ON loans (member_id);   -- created on every partition
+```
+
+Inserts route themselves. Check pruning with `EXPLAIN`:
+
+```sql
+EXPLAIN SELECT COUNT(*) FROM loans WHERE loaned >= '2026-03-01' AND loaned < '2026-04-01';
+--  Aggregate
+--    ->  Seq Scan on loans_2026 loans     <- only one partition
+```
+
+Archive the oldest year in two steps:
+
+```sql
+ALTER TABLE loans DETACH PARTITION loans_2023 CONCURRENTLY;   -- now an ordinary table
+-- copy it to cold storage (pg_dump -t loans_2023), then:
+DROP TABLE loans_2023;
+```
+
+## MySQL partitioning
+
+```sql
+CREATE TABLE loans (
+  id        BIGINT AUTO_INCREMENT,
+  book_id   BIGINT NOT NULL,
+  member_id BIGINT NOT NULL,
+  loaned    DATE   NOT NULL,
+  PRIMARY KEY (id, loaned)
+)
+PARTITION BY RANGE (YEAR(loaned)) (
+  PARTITION p2025 VALUES LESS THAN (2026),
+  PARTITION p2026 VALUES LESS THAN (2027),
+  PARTITION pmax  VALUES LESS THAN MAXVALUE
+);
+
+ALTER TABLE loans DROP PARTITION p2025;                 -- archive (data gone)
+ALTER TABLE loans REORGANIZE PARTITION pmax INTO (
+  PARTITION p2027 VALUES LESS THAN (2028),
+  PARTITION pmax  VALUES LESS THAN MAXVALUE);
+```
+
+Limits in MySQL: every unique key must include the partition key, partitioned InnoDB tables can't have foreign keys, and `EXPLAIN` shows the `partitions` column so you can see pruning.
+
+## When it helps and when it hurts
+
+**Helps:**
+- very large tables (hundreds of millions of rows) where most queries name a time range
+- retention rules: keep 24 months, drop the rest every month
+- maintenance per piece: vacuum, reindex or back up one partition
+
+**Hurts:**
+- queries that don't filter on the partition key: they read every partition, often slower than one big table
+- too many partitions: thousands of tiny partitions slow planning
+- unique constraints: they must include the partition key, so "unique email" across a table partitioned by date isn't possible directly
+- small tables: an index is simpler and faster
+
+<Callout kind="note" title="Partitioning is not sharding">
+Partitions live on one server. Sharding (<strong>MongoDB 11</strong>, <strong>Internals 13</strong>) spreads data across many servers. The ideas, range and hash keys, are the same.
+</Callout>
+
+## Try it
+
+SQLite has no declarative partitioning, so the playground builds it by hand, which is how PostgreSQL did it before version 10: one table per year (`loans_y2024`, `loans_y2025`, `loans_y2026`), each with a CHECK on its date range, and a `loan_history` view that glues them together with `UNION ALL`.
+
+<Sql title="Yearly partitions behind a view" setup={PARTS} sql={`SELECT substr(loaned, 1, 4) AS year, COUNT(*) AS loans
+FROM loan_history GROUP BY year ORDER BY year;
+
+SELECT COUNT(*) AS march_2026 FROM loans_y2026
+WHERE loaned >= '2026-03-01' AND loaned < '2026-04-01';`} />
+
+Querying `loans_y2026` directly is what pruning does for you automatically in PostgreSQL and MySQL.
+
+## Challenges
+
+<SqlCh setup={PARTS} ask="Count the 2025 loans by member through the loan_history view, as member_id and loans, ordered by member_id." sol={`SELECT member_id, COUNT(*) AS loans FROM loan_history
+WHERE loaned >= '2025-01-01' AND loaned < '2026-01-01'
+GROUP BY member_id ORDER BY member_id;`} ordered start={`SELECT member_id, COUNT(*) AS loans FROM loan_history GROUP BY member_id ORDER BY member_id;`} />
+
+<SqlCh setup={PARTS} ask="Archive 2024: copy loans_y2024 into a new table loans_archive_2024, drop loans_y2024, and recreate the loan_history view without it. The check counts rows per year in the view and in the archive." sol={`CREATE TABLE loans_archive_2024 AS SELECT * FROM loans_y2024;
+DROP VIEW loan_history;
+DROP TABLE loans_y2024;
+CREATE VIEW loan_history AS SELECT * FROM loans_y2025 UNION ALL SELECT * FROM loans_y2026;`} check={`SELECT substr(loaned, 1, 4) AS year, COUNT(*) FROM loan_history GROUP BY year
+UNION ALL SELECT 'archive', COUNT(*) FROM loans_archive_2024;`} start={`CREATE TABLE loans_archive_2024 AS SELECT * FROM loans_y2024;`} />
+
+<SqlCh setup={PARTS} ask="Add a 2027 partition: create loans_y2027 with the same columns and a CHECK for 2027 dates, recreate loan_history to include it, and insert loan id 30001 (book 3, member 2, loaned '2027-01-05'). The check reads 2027 through the view." sol={`CREATE TABLE loans_y2027 (id INTEGER PRIMARY KEY, book_id INTEGER, member_id INTEGER,
+  loaned TEXT NOT NULL CHECK (loaned >= '2027-01-01' AND loaned < '2028-01-01'));
+DROP VIEW loan_history;
+CREATE VIEW loan_history AS
+  SELECT * FROM loans_y2024 UNION ALL SELECT * FROM loans_y2025
+  UNION ALL SELECT * FROM loans_y2026 UNION ALL SELECT * FROM loans_y2027;
+INSERT INTO loans_y2027 VALUES (30001, 3, 2, '2027-01-05');`} check={`SELECT * FROM loan_history WHERE loaned >= '2027-01-01';`} start={`CREATE TABLE loans_y2027 (id INTEGER PRIMARY KEY, book_id INTEGER, member_id INTEGER,
+  loaned TEXT NOT NULL CHECK (loaned >= '2027-01-01' AND loaned < '2028-01-01'));
+INSERT INTO loans_y2027 VALUES (30001, 3, 2, '2027-01-05');`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What is partition pruning?", ["Deleting old partitions", "The planner skipping partitions that can't contain matching rows", "Compressing a partition", "Merging small partitions"], 1, "It works only when the query's WHERE constrains the partition key."],
+  ["Loans are partitioned by loaned. A query filters only on member_id. How many partitions are read?", ["One", "All of them", "None", "Only the newest"], 1, "Without a condition on the partition key, nothing can be pruned."],
+  ["Why is dropping a partition better than DELETE FROM loans WHERE loaned < '2024-01-01'?", ["It's the only way", "It removes the data almost instantly without row-by-row deletes, locks or bloat", "DELETE can't use dates", "It keeps a backup"], 1, "A big DELETE writes a log record per row and leaves dead space to clean up."],
+  ["In PostgreSQL, a table partitioned by loaned wants PRIMARY KEY (id). What's the catch?", ["None", "The primary key must include the partition key, so it becomes (id, loaned)", "Partitioned tables can't have keys", "id must be text"], 1, "Uniqueness is checked per partition, so the key must decide the partition."],
+  ["Which kind of partitioning spreads writes evenly when there's no natural range?", ["Range", "List", "Hash", "Default"], 2, "Hash partitioning sends each key to hash(key) mod N."],
+]} />
+
+## Exercises
+
+### 1. Monthly partitions
+
+Write PostgreSQL statements that partition a `readings(sensor int, taken timestamptz, value real)` table by month and create January and February 2027.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+CREATE TABLE readings (sensor int, taken timestamptz NOT NULL, value real)
+  PARTITION BY RANGE (taken);
+CREATE TABLE readings_2027_01 PARTITION OF readings
+  FOR VALUES FROM ('2027-01-01') TO ('2027-02-01');
+CREATE TABLE readings_2027_02 PARTITION OF readings
+  FOR VALUES FROM ('2027-02-01') TO ('2027-03-01');
+```
+
+In practice a scheduled job (or the `pg_partman` extension) creates next month's partition ahead of time.
+
+</details>
+
+### 2. Should you partition?
+
+The `members` table has 80,000 rows and queries by email. Partition by `joined` year?
+
+<details>
+<summary>Show the answer</summary>
+
+No. The table is small, queries don't filter on `joined`, so every query would read every partition, and a unique email constraint becomes impossible across partitions. An index on email is the right tool.
+
+</details>
+
+### 3. List partitions
+
+Write a MySQL table of branches' loans partitioned by `branch_code` into `p_dhaka` ('DHK') and `p_ctg` ('CTG', 'COX').
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+CREATE TABLE branch_loans (
+  id BIGINT AUTO_INCREMENT, branch_code CHAR(3) NOT NULL, loaned DATE NOT NULL,
+  PRIMARY KEY (id, branch_code)
+)
+PARTITION BY LIST COLUMNS (branch_code) (
+  PARTITION p_dhaka VALUES IN ('DHK'),
+  PARTITION p_ctg   VALUES IN ('CTG', 'COX')
+);
+```
+
+`LIST COLUMNS` allows text values; plain `LIST` needs integers.
+
+</details>
+
+## Build: loans partitioned by year with old years archived
+
+In PostgreSQL, create `loans` partitioned by year with a default partition, generate five million loans across five years, and compare `EXPLAIN ANALYZE` for a one-month query against the same data in an unpartitioned table. Then write a script that detaches the oldest year, dumps it to a file with `pg_dump -t`, and drops it.

@@ -1,0 +1,208 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Query tuning"
+track: d
+module: d8
+meta: "about 60 minutes · EXPLAIN ANALYZE in PostgreSQL and MySQL, sargable conditions, the N+1 problem, statistics, rewrites · 200,000-row playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "A slow query is almost always slow for one of a handful of reasons: no usable index, a condition the index can't serve, too many round trips, or a plan built on stale statistics. Learn to read EXPLAIN ANALYZE, spot each cause, and fix it, then try it on 200,000 rows in the browser."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="d8-nplus1" wide caption="The N+1 problem: one query for the list, then one more query per item. Each round trip is quick, but 101 of them are slow. One query with a join returns the same data in a single trip." />
+
+Three ideas carry this lesson:
+
+1. **Measure first.** Find the slow queries (**Practice 6**), then read their plans. Don't guess.
+2. **Make conditions sargable:** compare the indexed column itself, not a function of it.
+3. **Count round trips.** A fast query run 500 times is a slow page.
+
+## The tuning loop
+
+1. Find the query: slow query log, `pg_stat_statements`, or the app's tracing.
+2. Run `EXPLAIN ANALYZE` on it with realistic parameters.
+3. Find the step where most time or most rows go.
+4. Fix one thing: an index, a rewrite, fresh statistics.
+5. Measure again. Keep the change only if it helped.
+
+## Reading EXPLAIN ANALYZE
+
+**PostgreSQL:**
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT * FROM loans WHERE member_id = 3 ORDER BY loaned DESC LIMIT 10;
+```
+```
+Limit  (cost=0.29..8.31 rows=10 width=40) (actual time=0.031..0.044 rows=3 loops=1)
+  ->  Index Scan Backward using loans_member_loaned on loans
+        (cost=0.29..12.33 rows=15 width=40) (actual time=0.030..0.041 rows=3 loops=1)
+        Index Cond: (member_id = 3)
+        Buffers: shared hit=4
+Planning Time: 0.110 ms
+Execution Time: 0.060 ms
+```
+
+Read from the innermost line out. For each node compare **estimated `rows`** with **actual `rows`**: a big gap (estimated 10, actual 100,000) means bad statistics and probably a bad plan. `loops` multiplies: 2 ms × 5,000 loops is 10 seconds. `Buffers: shared read` means pages came from disk, `hit` from memory.
+
+**MySQL 8:**
+
+```sql
+EXPLAIN ANALYZE SELECT * FROM loans WHERE member_id = 3 ORDER BY loaned DESC LIMIT 10;
+-- -> Limit: 10 row(s)  (cost=1.05 rows=3) (actual time=0.04..0.05 rows=3 loops=1)
+--     -> Index lookup on loans using loans_member_loaned (member_id=3) (reverse) ...
+```
+
+Plain `EXPLAIN` in MySQL gives a table: watch `type` (`ALL` is a full scan, `ref` and `range` use an index), `key`, `rows`, and `Extra` (`Using filesort`, `Using temporary` are warning signs).
+
+Node names to know: Seq Scan / full table scan, Index Scan, Index Only Scan (covering), Bitmap Heap Scan, Nested Loop, Hash Join, Merge Join, Sort, Hash Aggregate.
+
+## Sargable conditions
+
+A condition is *sargable* (Search ARGument ABLE) when an index can find the matching rows directly. Wrapping the column in a function or calculation breaks it:
+
+| Not sargable | Sargable rewrite |
+|---|---|
+| `WHERE YEAR(loaned) = 2026` | `WHERE loaned >= '2026-01-01' AND loaned < '2027-01-01'` |
+| `WHERE substr(taken, 1, 7) = '2026-03'` | `WHERE taken >= '2026-03-01' AND taken < '2026-04-01'` |
+| `WHERE price * 1.15 > 100` | `WHERE price > 100 / 1.15` |
+| `WHERE lower(email) = 'a@x.com'` | index `lower(email)`, or use a case-insensitive type |
+| `WHERE name LIKE '%son'` | full-text or trigram index (**Design 5**) |
+| `WHERE member_id = '3'` on an integer column (MySQL, mixed types) | `WHERE member_id = 3` |
+
+When you can't change the query (it's in someone else's code), an expression index on exactly that expression helps instead.
+
+## The N+1 problem
+
+```python
+members = db.query("SELECT id, name FROM members")            # 1 query
+for m in members:
+    m.loans = db.query("SELECT * FROM loans WHERE member_id = ?", m.id)   # N queries
+```
+
+Each query takes 1 ms, but 1,000 members means 1,001 round trips: a second of waiting. ORMs do this silently when you touch a relation in a loop (**Practice 3**). Fixes:
+
+```sql
+-- one query with a join
+SELECT m.id, m.name, l.book_id, l.loaned
+FROM members m LEFT JOIN loans l ON l.member_id = m.id;
+
+-- or two queries: the list, then all children at once
+SELECT * FROM loans WHERE member_id IN (1, 2, 3, …);
+```
+
+In ORMs: `include` in Prisma, `selectinload` / `joinedload` in SQLAlchemy, `.Include()` in Entity Framework.
+
+## Statistics
+
+The planner estimates row counts from statistics: how many rows, how many distinct values, the most common values, a histogram. After a big load or delete they go stale. Refresh them:
+
+```sql
+ANALYZE loans;               -- PostgreSQL (autovacuum also does it)
+ANALYZE TABLE loans;         -- MySQL
+```
+
+For correlated columns (city and postcode), PostgreSQL can learn the relationship with `CREATE STATISTICS … (dependencies) ON city, postcode FROM members;`.
+
+## Common rewrites
+
+- **Select only the columns you need.** `SELECT *` defeats covering indexes and moves more data.
+- **`EXISTS` instead of `COUNT(*) > 0`.** EXISTS stops at the first match.
+- **Keyset paging instead of big `OFFSET`** (**SQL 3**).
+- **`UNION ALL` instead of `UNION`** when duplicates are impossible: no sort.
+- **Split an `OR` across different columns** into a `UNION ALL` of two indexed queries, if the planner can't combine indexes.
+- **Pre-aggregate** numbers you compute on every page load (a summary table or materialised view).
+
+<Callout kind="warn" title="Don't tune on an empty laptop database">
+Plans depend on table sizes and statistics. A query that's instant on 100 test rows can be a full scan on 10 million. Test with production-sized data, or at least read the production plan.
+</Callout>
+
+## Try it
+
+The playground has a `readings` table with 200,000 rows. The first query isn't sargable. Run both, then add the index and run both again (put `CREATE INDEX idx_taken ON readings (taken);` first).
+
+<Sql title="Sargable or not" extra="big" sql={`SELECT COUNT(*) FROM readings WHERE substr(taken, 1, 7) = '2026-03';
+SELECT COUNT(*) FROM readings WHERE taken >= '2026-03-01' AND taken < '2026-04-01';
+EXPLAIN QUERY PLAN SELECT COUNT(*) FROM readings WHERE taken >= '2026-03-01' AND taken < '2026-04-01';`} />
+
+With the index, the second query's plan becomes `SEARCH … USING COVERING INDEX idx_taken (taken>? AND taken<?)`, while the first can at best scan the whole index.
+
+## Challenges
+
+<SqlCh extra="big" ask="This query must be fast: SELECT MAX(value) FROM readings WHERE sensor = 42 AND taken >= '2026-06-01'. Create one index named idx_sensor_taken that lets it seek on both conditions. The check shows the plan." sol={`CREATE INDEX idx_sensor_taken ON readings (sensor, taken);`} check={`EXPLAIN QUERY PLAN SELECT MAX(value) FROM readings WHERE sensor = 42 AND taken >= '2026-06-01';`} start={`CREATE INDEX idx_sensor_taken ON readings (taken, sensor);`} />
+
+<SqlCh extra="big" ask="An app you can't change runs WHERE substr(taken, 1, 7) = '2026-03'. Create an expression index named idx_month that serves exactly that expression. The check shows the plan." sol={`CREATE INDEX idx_month ON readings (substr(taken, 1, 7));`} check={`EXPLAIN QUERY PLAN SELECT COUNT(*) FROM readings WHERE substr(taken, 1, 7) = '2026-03';`} start={`CREATE INDEX idx_month ON readings (taken);`} />
+
+<SqlCh extra="big" ask="Make SELECT sensor, value FROM readings WHERE sensor = 7 an index-only (covering) lookup with one index named idx_sensor_value. The check shows the plan." sol={`CREATE INDEX idx_sensor_value ON readings (sensor, value);`} check={`EXPLAIN QUERY PLAN SELECT sensor, value FROM readings WHERE sensor = 7;`} start={`CREATE INDEX idx_sensor_value ON readings (sensor);`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["In EXPLAIN ANALYZE, a node shows rows=10 estimated and rows=250000 actual. What does that suggest?", ["The query is fine", "The statistics are off, so the planner may have chosen a bad plan", "The index is corrupt", "The query returned too few rows"], 1, "Run ANALYZE, check for correlated columns, then look at the plan again."],
+  ["Which condition can use a plain index on loaned?", ["YEAR(loaned) = 2026", "loaned >= '2026-01-01' AND loaned < '2027-01-01'", "loaned + 0 > 0", "substr(loaned, 1, 4) = '2026'"], 1, "Only a condition on the bare column is sargable."],
+  ["A page lists 200 members and runs one loans query per member. What is this called?", ["A cartesian product", "The N+1 problem", "A deadlock", "Write skew"], 1, "1 query for the list plus N for the children. Fix it with a join or one IN query."],
+  ["In a MySQL EXPLAIN, what does type = ALL mean?", ["All indexes were used", "A full table scan", "The query is cached", "All rows matched"], 1, "ALL means every row is read. Look for ref, range or const instead."],
+  ["Why is EXISTS often better than COUNT(*) > 0 for 'does any row match'?", ["It's newer", "EXISTS can stop at the first matching row", "COUNT ignores indexes", "EXISTS sorts the result"], 1, "COUNT must count them all; EXISTS needs only one."],
+]} />
+
+## Exercises
+
+### 1. Rewrite it
+
+Make this sargable for an index on `loaned`: `SELECT * FROM loans WHERE DATE_FORMAT(loaned, '%Y-%m') = '2026-11';`
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT * FROM loans WHERE loaned >= '2026-11-01' AND loaned < '2026-12-01';
+```
+
+Half-open ranges (`>=` start, `<` next start) work for dates and timestamps alike and never miss the last day.
+
+</details>
+
+### 2. Read the plan
+
+```
+Nested Loop (actual time=0.05..4210.33 rows=50000 loops=1)
+  -> Seq Scan on members (actual rows=50000 loops=1)
+  -> Index Scan using loans_pkey on loans (actual rows=1 loops=50000)
+       Filter: (member_id = members.id)
+       Rows Removed by Filter: 120000
+```
+
+What's wrong, and what's the fix?
+
+<details>
+<summary>Show the answer</summary>
+
+For each of 50,000 members it scans loans through the primary key and throws away 120,000 rows by filter: `member_id` has no index of its own. Create `CREATE INDEX ON loans (member_id);` so the inner side becomes an index lookup on `member_id`, or the planner switches to a hash join.
+
+</details>
+
+### 3. Spot the N+1
+
+An API endpoint returns 50 books with their authors' names. The logs show 51 queries per request. Write the single query that replaces them.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT b.id, b.title, a.name AS author
+FROM books b LEFT JOIN authors a ON a.id = b.author_id
+ORDER BY b.title LIMIT 50;
+```
+
+In an ORM, ask for the relation eagerly (for example `include: { author: true }` in Prisma).
+
+</details>
+
+## Build: five slow queries, each ten times faster
+
+Load at least a million rows into a PostgreSQL or MySQL copy of the library (generate loans with `generate_series` or a script). Write five realistic slow queries: one non-sargable date filter, one missing index on a foreign key, one big OFFSET page, one N+1 loop in a small script, and one `SELECT *` that could be covering. For each, record the plan and time before and after your fix. Aim for at least ten times faster each.

@@ -1,0 +1,211 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "JSON inside SQL"
+track: d
+module: d1
+meta: "about 50 minutes · MySQL JSON and PostgreSQL jsonb compared · live playground · 4 challenges · 5-question quiz · 3 exercises"
+lede: "Relational databases store JSON too. A JSON column holds the parts of a record that really vary from row to row, next to ordinary columns that don't. Learn to store JSON in MySQL and as jsonb in PostgreSQL, pull values out with -> and ->>, turn arrays into rows, update one key in place, index what you search, and recognise when a JSON column is a design smell."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const META = `
+CREATE TABLE book_meta (book_id INTEGER PRIMARY KEY REFERENCES books(id), meta TEXT NOT NULL CHECK (json_valid(meta)));
+INSERT INTO book_meta VALUES
+ (1, '{"pages":324,"awards":["Pulitzer"],"first_edition":{"year":1987,"publisher":"Knopf"}}'),
+ (3, '{"pages":417,"awards":[],"translated_from":"Spanish","first_edition":{"year":1967,"publisher":"Sudamericana"}}'),
+ (5, '{"pages":104,"translated_from":"Bengali","translator":"Rabindranath Tagore","awards":["Nobel (author)"]}'),
+ (7, '{"pages":183,"series":"Earthsea","series_no":1,"awards":[]}'),
+ (8, '{"pages":304,"series":"Hainish","awards":["Hugo","Nebula"]}'),
+ (9, '{"pages":387,"series":"Hainish","awards":["Hugo","Nebula","Locus"]}'),
+ (16, '{"pages":32,"awards":[],"first_edition":{"year":1905,"publisher":"Indian Ladies Magazine"}}');
+`;
+
+## The picture
+
+<Fig name="d1-json" wide caption="Each book's extra details (pages, awards, series, first edition) sit in one JSON value. Path expressions such as <code>$.first_edition.year</code> reach inside it, and <code>json_each</code> turns an array into rows you can join and count." />
+
+Three ideas carry this lesson:
+
+1. **JSON columns hold variable data inside a fixed table.** Keep things every row has as normal columns; put the optional, varied extras in JSON.
+2. **Paths reach inside.** `->` returns JSON, `->>` returns plain text or numbers, and array functions turn lists into rows.
+3. **Index what you filter on.** A value buried in JSON is as unsearchable as any other until you index it.
+
+## Storing JSON
+
+```sql
+-- MySQL: a validated, binary JSON type
+CREATE TABLE book_meta (book_id INT PRIMARY KEY, meta JSON NOT NULL);
+
+-- PostgreSQL: jsonb (binary, indexable) is almost always the right choice
+CREATE TABLE book_meta (book_id bigint PRIMARY KEY, meta jsonb NOT NULL);
+
+-- SQLite: text, with a CHECK that it's valid JSON
+CREATE TABLE book_meta (book_id INTEGER PRIMARY KEY, meta TEXT NOT NULL CHECK (json_valid(meta)));
+```
+
+PostgreSQL's `json` type keeps the text exactly as written (spaces, key order, duplicate keys); `jsonb` stores it parsed, which is faster to query and can be indexed. MySQL's `JSON` is binary like `jsonb`.
+
+## Reading values
+
+| Task | MySQL | PostgreSQL (jsonb) | SQLite |
+|---|---|---|---|
+| Value as JSON | `meta -> '$.pages'` | `meta -> 'pages'` | `meta -> '$.pages'` |
+| Value as text / number | `meta ->> '$.pages'` | `meta ->> 'pages'` | `meta ->> '$.pages'` |
+| Nested | `meta ->> '$.first_edition.year'` | `meta #>> '{first_edition,year}'` | `meta ->> '$.first_edition.year'` |
+| Array element | `meta ->> '$.awards[0]'` | `meta -> 'awards' ->> 0` | `meta ->> '$.awards[0]'` |
+| Array length | `JSON_LENGTH(meta, '$.awards')` | `jsonb_array_length(meta -> 'awards')` | `json_array_length(meta, '$.awards')` |
+| Has a key | `JSON_CONTAINS_PATH(meta, 'one', '$.series')` | `meta ? 'series'` | `meta -> '$.series' IS NOT NULL` |
+
+The difference between `->` and `->>` matters: `->` gives JSON (a string comes back with its quotes, `"Hainish"`), while `->>` gives the plain value (`Hainish`), which is what you compare and display.
+
+## Arrays to rows
+
+To count awards, or join on them, turn the array into rows:
+
+```sql
+-- SQLite (also json_each in PostgreSQL as jsonb_array_elements_text)
+SELECT b.title, a.value AS award
+FROM book_meta m
+JOIN books b ON b.id = m.book_id,
+     json_each(m.meta, '$.awards') AS a;
+
+-- MySQL 8
+SELECT b.title, j.award
+FROM book_meta m JOIN books b ON b.id = m.book_id,
+     JSON_TABLE(m.meta, '$.awards[*]' COLUMNS (award VARCHAR(50) PATH '$')) AS j;
+```
+
+## Searching inside JSON
+
+```sql
+-- PostgreSQL containment: does meta contain this sub-document?
+SELECT * FROM book_meta WHERE meta @> '{"series": "Hainish"}';
+SELECT * FROM book_meta WHERE meta -> 'awards' ? 'Hugo';       -- array contains 'Hugo'
+
+-- MySQL
+SELECT * FROM book_meta WHERE JSON_CONTAINS(meta, '"Hugo"', '$.awards');
+```
+
+## Updating part of a document
+
+```sql
+-- SQLite and MySQL
+UPDATE book_meta SET meta = json_set(meta, '$.pages', 336) WHERE book_id = 1;     -- MySQL: JSON_SET
+UPDATE book_meta SET meta = json_remove(meta, '$.series_no') WHERE book_id = 7;
+
+-- PostgreSQL
+UPDATE book_meta SET meta = jsonb_set(meta, '{pages}', '336') WHERE book_id = 1;
+UPDATE book_meta SET meta = meta - 'series_no' WHERE book_id = 7;
+UPDATE book_meta SET meta = meta || '{"reprinted": true}' WHERE book_id = 1;     -- merge
+```
+
+The whole value is rewritten on disk either way, so a huge JSON document that changes often is costly.
+
+## Indexing JSON
+
+- **PostgreSQL**: a GIN index on the whole column serves `@>`, `?` and friends: `CREATE INDEX ON book_meta USING gin (meta);`. For one key, an expression index: `CREATE INDEX ON book_meta ((meta ->> 'series'));`.
+- **MySQL**: index a generated column that extracts the value, or a functional index: `ALTER TABLE book_meta ADD series VARCHAR(40) AS (meta ->> '$.series'), ADD INDEX (series);`. Multi-valued indexes (8.0.17+) index arrays.
+- **SQLite**: expression indexes work too: `CREATE INDEX idx_series ON book_meta (meta ->> '$.series');`.
+
+## When a JSON column is a smell
+
+<Callout kind="warn" title="Signs you should have used columns">
+
+- Every row has the same keys. Then they're columns.
+- You join on values inside the JSON, or need foreign keys from them. JSON can't have foreign keys.
+- You need constraints: required keys, types, unique values.
+- You keep extracting the same key in WHERE clauses all over the code.
+- The JSON holds a growing list (every comment, every event). That's a child table.
+
+</Callout>
+
+Good uses: attributes that vary by kind (a phone's screen size versus a book's page count), data you receive and store as-is (an API payload, settings), and sparse optional extras.
+
+## Try it
+
+The playground adds a `book_meta` table with JSON details for seven books.
+
+<Sql title="Querying JSON" setup={META} sql={`SELECT b.title,
+       m.meta ->> '$.pages' AS pages,
+       m.meta ->> '$.series' AS series,
+       json_array_length(m.meta, '$.awards') AS awards,
+       m.meta -> '$.first_edition' AS first_edition
+FROM book_meta m
+JOIN books b ON b.id = m.book_id;`} />
+
+Try: every award as its own row with `json_each`; the books in the Hainish series; the total pages of all seven; adding a key with `json_set`.
+
+## Challenges
+
+<SqlCh setup={META} ask="List the titles of books in the 'Hainish' series (from book_meta)." sol={`SELECT b.title FROM book_meta m JOIN books b ON b.id = m.book_id WHERE m.meta ->> '$.series' = 'Hainish';`} start={`SELECT b.title, m.meta FROM book_meta m JOIN books b ON b.id = m.book_id;`} />
+
+<SqlCh setup={META} ask="List every award as its own row with the book's title: return title and award." sol={`SELECT b.title, a.value FROM book_meta m JOIN books b ON b.id = m.book_id, json_each(m.meta, '$.awards') AS a;`} start={`SELECT b.title, m.meta -> '$.awards' FROM book_meta m JOIN books b ON b.id = m.book_id;`} />
+
+<SqlCh setup={META} ask="Find the total number of pages across every book in book_meta." sol={`SELECT SUM(meta ->> '$.pages') FROM book_meta;`} start={`SELECT meta ->> '$.pages' FROM book_meta;`} />
+
+<SqlCh setup={META} ask="Beloved (book 1) has been reprinted with 336 pages. Change only the pages key. The check reads its pages and awards." sol={`UPDATE book_meta SET meta = json_set(meta, '$.pages', 336) WHERE book_id = 1;`} check={`SELECT meta ->> '$.pages', meta -> '$.awards' FROM book_meta WHERE book_id = 1;`} start={`UPDATE book_meta SET meta = '{"pages":336}' WHERE book_id = 1;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["In PostgreSQL, which type should you usually choose for JSON?", ["json", "jsonb", "text", "varchar"], 1, "jsonb is stored parsed, which makes it faster to query and lets you index it. json only preserves the original text."],
+  ["What's the difference between meta -> '$.series' and meta ->> '$.series' in SQLite or MySQL?", ["None", "-> returns JSON (with quotes for strings); ->> returns the plain value", "->> is for arrays", "-> is faster"], 1, "Use ->> when you compare or display the value; -> when you want JSON to pass on."],
+  ["Which is a sign a JSON column should be ordinary columns?", ["Rows have very different keys", "Every row has the same keys and you filter on them constantly", "You store an API payload as received", "Keys are optional"], 1, "Fixed, frequently queried keys get types, constraints and simple indexes as columns."],
+  ["How do you make WHERE meta @> '{\"series\": \"Hainish\"}' fast in PostgreSQL?", ["A B-tree on meta", "A GIN index on meta", "It can't be indexed", "VACUUM"], 1, "GIN indexes the keys and values inside jsonb, so containment searches use it."],
+  ["What turns a JSON array into rows you can count and join?", ["json_set", "json_each (PostgreSQL: jsonb_array_elements; MySQL: JSON_TABLE)", "->>", "CAST"], 1, "Table functions expand an array into one row per element."],
+]} />
+
+## Exercises
+
+### 1. Design the split
+
+A shop sells books, phones and shoes. Every product has a name, price and stock; books have pages and ISBN; phones have a screen size and storage options; shoes have sizes and colours. Design the table.
+
+<details>
+<summary>Show the answer</summary>
+
+`products(id, kind, name, price numeric, stock int, attributes jsonb)`, with `attributes` holding the kind-specific details, plus a CHECK or validation per kind. If you often search books by ISBN, promote `isbn` to a real column with a UNIQUE index (NULL for other kinds), or index the JSON path.
+
+</details>
+
+### 2. Translate to PostgreSQL
+
+Write in PostgreSQL: (a) titles of books with more than 300 pages; (b) books that won a Hugo; (c) add `"reprinted": true` to book 1.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT b.title FROM book_meta m JOIN books b ON b.id = m.book_id WHERE (m.meta ->> 'pages')::int > 300;
+SELECT b.title FROM book_meta m JOIN books b ON b.id = m.book_id WHERE m.meta -> 'awards' ? 'Hugo';
+UPDATE book_meta SET meta = meta || '{"reprinted": true}' WHERE book_id = 1;
+```
+
+`->>` returns text, so cast before comparing numbers.
+
+</details>
+
+### 3. Awards per book
+
+In the playground, list each book in `book_meta` with its number of awards, including books with none, sorted by most awards.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT b.title, json_array_length(m.meta, '$.awards') AS awards
+FROM book_meta m JOIN books b ON b.id = m.book_id
+ORDER BY awards DESC, b.title;
+```
+
+The Dispossessed has 3, The Left Hand of Darkness 2, Beloved and Gitanjali 1, the rest 0.
+
+</details>
+
+## Build: book metadata as JSON
+
+Add a `book_meta` table to your own MySQL and PostgreSQL databases. Store pages, awards, series and first-edition details for ten books, with different keys for different books. Write queries for books in a series, books with a given award, and average pages per genre. Add the index each query needs and check with EXPLAIN that it's used.

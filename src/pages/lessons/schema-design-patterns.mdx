@@ -1,0 +1,192 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Schema design patterns"
+track: d
+module: d4
+meta: "about 60 minutes · soft deletes, audit, tags, polymorphic links, EAV, four ways to store a tree · live playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Some problems come up in almost every schema: deleting without losing data, tagging things, a comment that can belong to a book or a member, and nested categories. Learn the common patterns, the traps in the popular ones, and four ways to store a tree, compared by running them."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const CATS = `CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT NOT NULL, parent_id INTEGER REFERENCES categories(id));
+INSERT INTO categories VALUES
+ (1,'All',NULL),(2,'Fiction',1),(3,'Non-fiction',1),(4,'Fantasy',2),(5,'Science fiction',2),
+ (6,'Romance',2),(7,'History',3),(8,'Science',3),(9,'Space opera',5),(10,'Cyberpunk',5);
+CREATE TABLE cat_paths (ancestor INTEGER, descendant INTEGER, depth INTEGER, PRIMARY KEY (ancestor, descendant));
+INSERT INTO cat_paths
+WITH RECURSIVE p(a, d, depth) AS (
+  SELECT id, id, 0 FROM categories
+  UNION ALL
+  SELECT p.a, c.id, p.depth + 1 FROM p JOIN categories c ON c.parent_id = p.d)
+SELECT a, d, depth FROM p;
+CREATE TABLE cat_sets (id INTEGER PRIMARY KEY, name TEXT, lft INTEGER, rgt INTEGER);
+INSERT INTO cat_sets VALUES
+ (1,'All',1,20),(2,'Fiction',2,13),(4,'Fantasy',3,4),(5,'Science fiction',5,10),(9,'Space opera',6,7),
+ (10,'Cyberpunk',8,9),(6,'Romance',11,12),(3,'Non-fiction',14,19),(7,'History',15,16),(8,'Science',17,18);`;
+
+## The picture
+
+<Fig name="d4-trees" wide caption="The same category tree stored four ways: each row points to its parent (adjacency list), each row stores its full path, each row stores left and right numbers (nested sets), or a separate table lists every ancestor and descendant pair (closure table)." />
+
+Three ideas carry this lesson:
+
+1. **Patterns are trade-offs, not rules.** Each one makes some queries easy and others hard.
+2. **Keep foreign keys working.** Designs that can't have real foreign keys (polymorphic links, EAV) quietly lose integrity.
+3. **For trees, choose by what you do most:** read subtrees, move branches, or insert leaves.
+
+## Soft deletes
+
+Instead of deleting, mark the row:
+
+```sql
+ALTER TABLE books ADD COLUMN deleted_at TEXT;     -- NULL = live
+UPDATE books SET deleted_at = '2026-12-22' WHERE id = 17;
+CREATE VIEW live_books AS SELECT * FROM books WHERE deleted_at IS NULL;
+```
+
+Good for undo and history. The costs: every query must remember the filter (use a view or RLS), unique constraints now clash with deleted rows (use a partial unique index `WHERE deleted_at IS NULL`), and data protection laws may require a real delete anyway.
+
+## Audit tables
+
+An audit table records who changed what and when, filled by a trigger (**Design 2**) or by the app. Store the old and new values, the user and the time. Keep it append-only: no UPDATE or DELETE grants on it for the app user (**Design 3**).
+
+## Tags (many-to-many)
+
+The right way is a junction table, as in **Foundations 4**:
+
+```sql
+CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+CREATE TABLE book_tags (book_id INTEGER REFERENCES books(id), tag_id INTEGER REFERENCES tags(id),
+                        PRIMARY KEY (book_id, tag_id));
+```
+
+The tempting wrong way is a comma-separated text column (`'classic,award,translated'`): you can't index it, join it or stop typos. PostgreSQL's array column with a GIN index is a reasonable middle ground when tags have no data of their own.
+
+## Polymorphic links and their problem
+
+A `comments` table where a comment belongs to a book *or* a member is often built like this:
+
+```sql
+CREATE TABLE comments (id INTEGER PRIMARY KEY, target_type TEXT, target_id INTEGER, body TEXT);
+-- ('book', 3, 'Loved it') or ('member', 2, 'Always on time')
+```
+
+`target_id` can't have a foreign key: it points at different tables depending on another column. Nothing stops `('book', 999, …)`. Better options:
+
+- one nullable foreign key per target, with a check that exactly one is set:
+  `book_id INTEGER REFERENCES books(id), member_id INTEGER REFERENCES members(id), CHECK ((book_id IS NULL) <> (member_id IS NULL))`
+- or a separate table per target: `book_comments`, `member_comments`.
+
+## Entity-attribute-value (EAV)
+
+EAV stores each attribute as a row: `(entity_id, attribute, value)`. It looks flexible, but every value becomes text, you can't require an attribute, and reading one entity takes a pivot. Today a JSON column (**Design 1**) does the same job with less pain. Use EAV only when users define their own attributes and you need to query across them.
+
+## Four ways to store a tree
+
+| Design | Read a subtree | Move a branch | Insert a leaf | Integrity |
+|---|---|---|---|---|
+| **Adjacency list** (`parent_id`) | recursive CTE | update one row | one row | foreign key works |
+| **Path** (`'/1/2/5/'`, or `ltree` in PostgreSQL) | `LIKE '/1/2/%'` | rewrite every descendant's path | one row | no foreign key on the path |
+| **Nested sets** (`lft`, `rgt`) | `BETWEEN`, very fast | renumber much of the tree | renumber much of the tree | easy to corrupt |
+| **Closure table** (all ancestor pairs) | one join | delete and reinsert pairs | one row per ancestor | foreign keys work |
+
+Adjacency lists plus recursive CTEs (**SQL 13**) are the default now. Choose a closure table when subtree reads are frequent and deep; `ltree` when you're on PostgreSQL and want path queries with an index.
+
+## Try it
+
+The playground has the category tree three ways: `categories` (adjacency list), `cat_paths` (closure table) and `cat_sets` (nested sets). All three queries list everything under Fiction.
+
+<Sql title="Everything under Fiction, three ways" setup={CATS} sql={`-- adjacency list: walk down with a recursive CTE
+WITH RECURSIVE sub(id, name) AS (
+  SELECT id, name FROM categories WHERE id = 2
+  UNION ALL
+  SELECT c.id, c.name FROM categories c JOIN sub ON c.parent_id = sub.id)
+SELECT name FROM sub ORDER BY name;
+
+-- closure table: one join
+SELECT c.name FROM cat_paths p JOIN categories c ON c.id = p.descendant
+WHERE p.ancestor = 2 ORDER BY c.name;
+
+-- nested sets: a range
+SELECT child.name FROM cat_sets parent JOIN cat_sets child
+  ON child.lft BETWEEN parent.lft AND parent.rgt
+WHERE parent.id = 2 ORDER BY child.name;`} />
+
+## Challenges
+
+<SqlCh setup={CATS} ask="Using the closure table cat_paths, list the ancestors of Cyberpunk (id 10), nearest first, as name and depth. Leave out Cyberpunk itself." sol={`SELECT c.name, p.depth FROM cat_paths p JOIN categories c ON c.id = p.ancestor
+WHERE p.descendant = 10 AND p.depth > 0 ORDER BY p.depth;`} ordered start={`SELECT * FROM cat_paths WHERE descendant = 10;`} />
+
+<SqlCh setup={CATS} ask="Add a new category 'Poetry' (id 11) under Fiction (id 2): insert it into categories, and insert its rows into cat_paths (itself at depth 0, plus one row for each ancestor of Fiction with depth + 1). The check lists Poetry's ancestors." sol={`INSERT INTO categories VALUES (11, 'Poetry', 2);
+INSERT INTO cat_paths (ancestor, descendant, depth)
+SELECT ancestor, 11, depth + 1 FROM cat_paths WHERE descendant = 2
+UNION ALL SELECT 11, 11, 0;`} check={`SELECT ancestor, depth FROM cat_paths WHERE descendant = 11 ORDER BY depth;`} start={`INSERT INTO categories VALUES (11, 'Poetry', 2);`} />
+
+<SqlCh setup={CATS} ask="Using the nested sets in cat_sets, list the leaf categories (those with no children). In nested sets, a leaf has rgt = lft + 1. Show the names in alphabetical order." sol={`SELECT name FROM cat_sets WHERE rgt = lft + 1 ORDER BY name;`} ordered start={`SELECT name FROM cat_sets ORDER BY name;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What's the main integrity problem with a polymorphic target_type and target_id pair?", ["It's slow", "target_id can't have a foreign key, so it can point at rows that don't exist", "It can't store integers", "It needs a view"], 1, "A foreign key points at one table. When the table depends on another column, the database can't enforce it."],
+  ["A table with soft deletes has UNIQUE (email). A member is soft-deleted and re-joins with the same email. What happens?", ["It works", "The insert fails on the unique constraint", "The old row is restored", "The email is changed"], 1, "The deleted row still holds the email. A partial unique index on live rows only (WHERE deleted_at IS NULL) fixes it."],
+  ["Which tree design makes 'read the whole subtree' a single range condition?", ["Adjacency list", "Nested sets", "Polymorphic links", "EAV"], 1, "Every descendant's lft lies between the parent's lft and rgt. The price is renumbering when the tree changes."],
+  ["Which tree design is the usual default today in MySQL 8 and PostgreSQL?", ["Nested sets", "Adjacency list with recursive CTEs", "EAV", "Comma-separated paths"], 1, "Recursive CTEs made the simple parent_id design easy to query, and it keeps a real foreign key."],
+  ["Why is a comma-separated tags column a poor design?", ["It uses too much disk", "It can't be indexed, joined or checked for valid values", "SQL can't store commas", "It breaks transactions"], 1, "A junction table (or a PostgreSQL array with a GIN index) keeps each tag a real value."],
+]} />
+
+## Exercises
+
+### 1. Unique among live rows
+
+Write a PostgreSQL index that keeps member emails unique only among rows that aren't soft-deleted.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+CREATE UNIQUE INDEX members_email_live ON members (email) WHERE deleted_at IS NULL;
+```
+
+SQLite supports the same partial index. MySQL doesn't; there you can use a generated column that is NULL for deleted rows and put the unique index on it.
+
+</details>
+
+### 2. Fix the polymorphic table
+
+Rewrite `comments(target_type, target_id, body)` so every comment's target is checked by a foreign key.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+CREATE TABLE comments (
+  id        INTEGER PRIMARY KEY,
+  book_id   INTEGER REFERENCES books(id),
+  member_id INTEGER REFERENCES members(id),
+  body      TEXT NOT NULL,
+  CHECK ((book_id IS NULL) <> (member_id IS NULL))
+);
+```
+
+The CHECK says exactly one of the two is set.
+
+</details>
+
+### 3. Move a branch
+
+In the adjacency list, move Science fiction (id 5) and everything under it from Fiction to the top, under All (id 1). How many rows change? How many would change with nested sets?
+
+<details>
+<summary>Show the answer</summary>
+
+Adjacency list: one row, `UPDATE categories SET parent_id = 1 WHERE id = 5;`. Nested sets: the moved branch's three rows get new numbers, and so do Fiction, Romance and every row to the right of the old and new positions: most of the table.
+
+</details>
+
+## Build: three designs for nested categories, compared
+
+Load 1,000 nested categories in PostgreSQL as an adjacency list, a closure table and an `ltree` path. Time three operations on each: read a subtree, list a node's ancestors, and move a branch. Write a short table of your results and which design you'd choose for a shop's product categories.

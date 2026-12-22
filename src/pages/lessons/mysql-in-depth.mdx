@@ -1,0 +1,189 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "MySQL in depth"
+track: d
+module: d7
+meta: "about 50 minutes · InnoDB, sql_mode, utf8mb4 and collations, the binary log, MySQL 8, MariaDB · playground on bytes and collations · 3 challenges · 5-question quiz · 3 exercises"
+lede: "MySQL runs a huge share of the web, and most MySQL surprises come from a few settings. Learn why InnoDB is the only storage engine you should use, how sql_mode decides whether bad data is rejected or silently changed, why 'utf8' can't store an emoji, how collations decide what counts as equal, what the binary log is for, and where MariaDB has gone its own way."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="d7-utf8" wide caption="UTF-8 uses 1 to 4 bytes per character. MySQL's old utf8 (now called utf8mb3) stops at 3 bytes, so emoji and some rare characters can't be stored. utf8mb4 is real UTF-8." />
+
+Three ideas carry this lesson:
+
+1. **Use InnoDB, utf8mb4 and strict sql_mode.** Those three choices prevent most MySQL horror stories.
+2. **A collation decides what's equal and how text sorts**, including whether `'Dhaka' = 'dhaka'`.
+3. **The binary log records every change**, and replication and point-in-time recovery are built on it.
+
+## Storage engines: InnoDB versus MyISAM
+
+MySQL lets each table choose a storage engine. Two matter:
+
+| | InnoDB (default since 5.5) | MyISAM (legacy) |
+|---|---|---|
+| Transactions | yes | no |
+| Crash recovery | yes, with a redo log | no; tables can be corrupted |
+| Foreign keys | yes | parsed and ignored |
+| Locking | row-level | whole table |
+| Rows stored | in primary key order (clustered index) | in insertion order (heap) |
+
+InnoDB's clustered index means the table *is* a B+ tree ordered by the primary key (**Internals 4**). That's why a short, increasing primary key (`BIGINT AUTO_INCREMENT`) is fast and random UUIDs as primary keys are slow: every insert lands in a random page.
+
+Check with `SHOW TABLE STATUS` or `SELECT table_name, engine FROM information_schema.tables WHERE table_schema = 'library';`.
+
+## sql_mode: strict or forgiving
+
+Old MySQL accepted almost anything and "fixed" it quietly. Without strict mode:
+
+```sql
+SET sql_mode = '';
+INSERT INTO books (title, year) VALUES ('A very long title that does not fit…', 'nineteen');
+-- Query OK, 1 row affected, 2 warnings   (title cut, year stored as 0)
+```
+
+With MySQL 8's default:
+
+```sql
+SELECT @@sql_mode;
+-- ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,
+-- ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+INSERT INTO books (title, year) VALUES ('…', 'nineteen');
+-- ERROR 1366: Incorrect integer value
+```
+
+Keep the defaults. `STRICT_TRANS_TABLES` turns bad values into errors, `NO_ZERO_DATE` rejects `'0000-00-00'`, and `ONLY_FULL_GROUP_BY` stops the grouping trap from **SQL 5**. Hosting panels and old apps sometimes switch them off; check `@@GLOBAL.sql_mode` on any server you inherit.
+
+## utf8mb4 and collations
+
+In MySQL, `utf8` historically meant **utf8mb3**: at most 3 bytes per character. Emoji (📚, 4 bytes) and some CJK characters fail or get cut off. Always use **utf8mb4**, the default in MySQL 8:
+
+```sql
+CREATE DATABASE library CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+ALTER TABLE members CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+```
+
+Set the connection too (`charset=utf8mb4` in the driver's connection string), or the client may send text in another encoding.
+
+A **collation** is the rule for comparing text. Its name says how it behaves:
+
+| Suffix | Means | `'Dhaka' = 'dhaka'` | `'García' = 'Garcia'` |
+|---|---|---|---|
+| `_ai_ci` | accent and case insensitive | true | true |
+| `_as_ci` | accent sensitive, case insensitive | true | false |
+| `_as_cs` | accent and case sensitive | false | false |
+| `_bin` | compare bytes | false | false |
+
+Insensitive collations also affect `UNIQUE`: two emails differing only in case count as duplicates, which is usually what you want. PostgreSQL compares case-sensitively by default; use `citext`, `lower()` or a nondeterministic ICU collation there.
+
+## The binary log
+
+The binary log (binlog) records every change that's committed, in commit order. It serves two jobs:
+
+- **Replication:** replicas read the primary's binlog and apply the same changes (**Internals 12**).
+- **Point-in-time recovery:** restore last night's backup, then replay the binlog up to one second before someone ran the bad `DELETE` (**Practice 5**).
+
+Use `binlog_format = ROW` (the default): it logs the changed rows, not the statements, so non-deterministic statements replicate safely. Set `binlog_expire_logs_seconds` so old logs don't fill the disk.
+
+## MySQL 8 features worth knowing
+
+Window functions and CTEs (**SQL 13–14**), `CHECK` constraints that are actually enforced (since 8.0.16), functional indexes, invisible indexes (test dropping one safely), descending indexes, `JSON_TABLE`, instant `ADD COLUMN`, roles (**Design 3**), `EXPLAIN ANALYZE` (**Design 8**), and atomic data dictionary changes.
+
+## MariaDB differences
+
+MariaDB forked from MySQL in 2009 and has drifted:
+
+- Different JSON: `JSON` is an alias for `LONGTEXT` with a check; no binary JSON format.
+- Its own features: system-versioned (temporal) tables, sequences, `RETURNING` on `INSERT` and `DELETE`, the Aria and ColumnStore engines, Galera clustering built in.
+- Replication with MySQL works only in some version combinations; GTIDs are incompatible.
+- Default collation names and some optimiser behaviour differ.
+
+Treat them as two databases that share a family and a client protocol.
+
+<Callout kind="tip" title="Settings to check on any MySQL server">
+<code>SELECT @@version, @@sql_mode, @@character_set_server, @@collation_server, @@innodb_buffer_pool_size, @@binlog_format;</code> The buffer pool should be most of the server's memory on a dedicated database machine (<strong>Internals 3</strong>).
+</Callout>
+
+## Try it
+
+SQLite always stores text as UTF-8, so we can see the bytes. `length()` counts characters; casting to a BLOB counts bytes. Run it, then try your own name in Bengali.
+
+<Sql title="Characters versus bytes" sql={`SELECT '📚' AS text, length('📚') AS chars, length(CAST('📚' AS BLOB)) AS bytes
+UNION ALL SELECT 'মায়া', length('মায়া'), length(CAST('মায়া' AS BLOB))
+UNION ALL SELECT 'García', length('García'), length(CAST('García' AS BLOB))
+UNION ALL SELECT 'Dhaka', length('Dhaka'), length(CAST('Dhaka' AS BLOB));`} />
+
+The book emoji needs 4 bytes: a `utf8mb3` column would reject it or cut it off.
+
+## Challenges
+
+<SqlCh ask="List the authors whose names need more bytes than characters (that is, contain non-ASCII characters), with name, chars and bytes." sol={`SELECT name, length(name) AS chars, length(CAST(name AS BLOB)) AS bytes
+FROM authors WHERE length(CAST(name AS BLOB)) > length(name);`} start={`SELECT name, length(name) AS chars FROM authors;`} />
+
+<SqlCh ask="Find members whose city is 'dhaka' typed in lower case, ignoring case, the way a MySQL _ci collation would. Use COLLATE NOCASE. Show id and name." sol={`SELECT id, name FROM members WHERE city = 'dhaka' COLLATE NOCASE;`} start={`SELECT id, name FROM members WHERE city = 'dhaka';`} />
+
+<SqlCh ask="Create a table emails (address TEXT COLLATE NOCASE UNIQUE), insert 'ayesha@example.com', then try to insert 'Ayesha@Example.com' with INSERT OR IGNORE. The check counts the rows: a case-insensitive unique column keeps only one." sol={`CREATE TABLE emails (address TEXT COLLATE NOCASE UNIQUE);
+INSERT INTO emails VALUES ('ayesha@example.com');
+INSERT OR IGNORE INTO emails VALUES ('Ayesha@Example.com');`} check={`SELECT COUNT(*) AS n FROM emails;`} start={`CREATE TABLE emails (address TEXT UNIQUE);
+INSERT INTO emails VALUES ('ayesha@example.com');
+INSERT OR IGNORE INTO emails VALUES ('Ayesha@Example.com');`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Why should new MySQL tables use InnoDB rather than MyISAM?", ["MyISAM is faster for everything", "InnoDB has transactions, crash recovery, foreign keys and row locks", "InnoDB uses less disk", "MyISAM can't store text"], 1, "MyISAM has none of these and is kept only for old systems."],
+  ["A MySQL column uses CHARACTER SET utf8. Can it store 📚?", ["Yes", "No: utf8 means utf8mb3, at most 3 bytes per character, and the emoji needs 4", "Only in MariaDB", "Only with _bin collation"], 1, "Use utf8mb4, which is real UTF-8."],
+  ["With sql_mode = '' (not strict), inserting 'nineteen' into an INT column does what?", ["Raises an error", "Stores 0 with a warning", "Stores NULL", "Stores the text"], 1, "Non-strict mode converts bad values and only warns, which hides bugs. Strict mode raises an error."],
+  ["Under utf8mb4_0900_ai_ci, is 'García' = 'garcia'?", ["No", "Yes: ai means accent insensitive and ci case insensitive", "Only with LIKE", "Only for UNIQUE"], 1, "The collation's suffix tells you which differences it ignores."],
+  ["What is the binary log used for?", ["Storing indexes", "Replication and point-in-time recovery", "Query caching", "Error messages"], 1, "It records every committed change in order, so replicas and restores can replay them."],
+]} />
+
+## Exercises
+
+### 1. Fix an old table
+
+An inherited table was created with `ENGINE=MyISAM DEFAULT CHARSET=utf8`. Write the statements that convert it to InnoDB and utf8mb4.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+ALTER TABLE members ENGINE = InnoDB;
+ALTER TABLE members CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+```
+
+Both rebuild the table, so run them in a quiet period or with an online schema change tool (**Practice 4**). Check index lengths: a `VARCHAR(255)` index needs up to 1,020 bytes in utf8mb4, which fits InnoDB's 3,072-byte limit.
+
+</details>
+
+### 2. Why did this pass?
+
+On an old server, `INSERT INTO loans (loaned) VALUES ('2026-02-30')` succeeded and stored `0000-00-00`. What setting explains it, and what should it be?
+
+<details>
+<summary>Show the answer</summary>
+
+A non-strict `sql_mode` without `NO_ZERO_DATE`. Set the MySQL 8 default (`STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,…`) globally and in the config file; then the insert fails with "Incorrect date value".
+
+</details>
+
+### 3. Case-sensitive passwords? No. Case-sensitive codes? Yes.
+
+Discount codes `ABC1` and `abc1` must be different. The table uses `utf8mb4_0900_ai_ci`. What do you change?
+
+<details>
+<summary>Show the answer</summary>
+
+Give that one column a case-sensitive collation: `code VARCHAR(20) COLLATE utf8mb4_0900_as_cs UNIQUE` (or `utf8mb4_bin`). Collations can be set per column, so the rest of the table stays case-insensitive. (Passwords are never compared in SQL at all: store a hash, **Practice 2**.)
+
+</details>
+
+## Build: a MySQL setup that stores emoji correctly and rejects bad dates
+
+In Docker, start MySQL 8 with a config file that sets `character-set-server = utf8mb4`, `collation-server = utf8mb4_0900_ai_ci` and the strict default `sql_mode`. Create the library tables, insert a member named with an emoji and a Bengali name, and read them back from a driver in Python or Node. Then try to insert `'2026-02-30'` and `'0000-00-00'` and confirm both are rejected.

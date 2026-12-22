@@ -1,0 +1,213 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "PostgreSQL power features"
+track: d
+module: d6
+meta: "about 55 minutes · arrays, ranges, enums, generated columns, partial and expression indexes, extensions, LISTEN and NOTIFY · playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "PostgreSQL does far more than standard SQL. Learn the features that change how you design: arrays, range types with exclusion constraints, enums, generated columns, partial and expression indexes, extensions such as PostGIS and pgvector, and LISTEN and NOTIFY. Then build room bookings that the database itself refuses to double-book."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const ROOMS = `CREATE TABLE bookings (
+  id INTEGER PRIMARY KEY, room TEXT NOT NULL, starts TEXT NOT NULL, ends TEXT NOT NULL,
+  CHECK (ends > starts));
+INSERT INTO bookings (room, starts, ends) VALUES
+ ('Study A', '2026-12-22 09:00', '2026-12-22 11:00'),
+ ('Study A', '2026-12-22 13:00', '2026-12-22 14:00'),
+ ('Study B', '2026-12-22 10:00', '2026-12-22 12:00');`;
+
+## The picture
+
+<Fig name="d6-ranges" wide caption="A range is one value with a start and an end. An exclusion constraint says no two rows for the same room may have overlapping ranges, and the database enforces it on every insert." />
+
+Three ideas carry this lesson:
+
+1. **Richer types move rules into the schema.** A range type knows what "overlaps" means; an enum knows its allowed values.
+2. **Indexes can be partial or on expressions**, so they're small and match exactly the queries you run.
+3. **Extensions add whole features:** maps (PostGIS), vectors (pgvector), scheduling, foreign data. Check `SELECT * FROM pg_available_extensions`.
+
+## Arrays
+
+```sql
+CREATE TABLE books (id bigint PRIMARY KEY, title text, tags text[]);
+INSERT INTO books VALUES (7, 'A Wizard of Earthsea', ARRAY['fantasy', 'classic', 'magic']);
+
+SELECT title FROM books WHERE 'magic' = ANY(tags);           -- contains one
+SELECT title FROM books WHERE tags @> ARRAY['fantasy','classic'];  -- contains all
+SELECT unnest(tags) FROM books WHERE id = 7;                -- one row per tag
+CREATE INDEX books_tags ON books USING GIN (tags);          -- makes @> fast
+```
+
+Arrays suit small lists of plain values. When the items have their own data or need foreign keys, use a junction table (**Design 4**).
+
+## Range types and exclusion constraints
+
+PostgreSQL has `int4range`, `numrange`, `daterange`, `tsrange` and `tstzrange`, plus multiranges. Bounds are written `[` inclusive or `(` exclusive:
+
+```sql
+SELECT '[2026-12-01, 2026-12-15)'::daterange @> '2026-12-10'::date;   -- true: contains
+SELECT '[1,5)'::int4range && '[4,9)'::int4range;                       -- true: overlap
+```
+
+The killer feature is the exclusion constraint:
+
+```sql
+CREATE EXTENSION btree_gist;   -- lets GiST compare plain columns with =
+CREATE TABLE bookings (
+  id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  room   text NOT NULL,
+  during tstzrange NOT NULL,
+  EXCLUDE USING gist (room WITH =, during WITH &&)
+);
+INSERT INTO bookings (room, during) VALUES ('Study A', '[2026-12-22 09:00, 2026-12-22 11:00)');
+INSERT INTO bookings (room, during) VALUES ('Study A', '[2026-12-22 10:00, 2026-12-22 12:00)');
+-- ERROR: conflicting key value violates exclusion constraint
+```
+
+"No two rows with equal `room` and overlapping `during`." Two people booking at the same moment can't both succeed, which app-side checks can't promise without locks. Using `[start, end)` means 9–11 and 11–13 don't overlap.
+
+## Enums and domains
+
+```sql
+CREATE TYPE loan_status AS ENUM ('out', 'returned', 'lost');
+ALTER TABLE loans ADD COLUMN status loan_status NOT NULL DEFAULT 'out';
+
+CREATE DOMAIN isbn13 AS text CHECK (VALUE ~ '^97[89][0-9]{10}$');
+```
+
+Enums sort in declared order and take 4 bytes. Adding a value is easy (`ALTER TYPE … ADD VALUE`); removing one isn't. A lookup table or a CHECK is easier to change.
+
+## Generated columns
+
+```sql
+ALTER TABLE loans ADD COLUMN days_out integer
+  GENERATED ALWAYS AS (returned - loaned) STORED;
+```
+
+Computed from other columns on write, so it's always right and can be indexed. MySQL and SQLite have them too (SQLite also has VIRTUAL ones computed on read).
+
+## Partial and expression indexes
+
+```sql
+CREATE INDEX loans_out ON loans (due) WHERE returned IS NULL;        -- only open loans
+CREATE INDEX members_email_lower ON members (lower(email));          -- for lower(email) = ...
+```
+
+A partial index stays small when most rows don't match; an expression index serves queries that wrap a column in a function (**Design 8**). SQLite has both; MySQL 8 has functional indexes but not partial ones.
+
+## Extensions
+
+| Extension | Adds |
+|---|---|
+| `postgis` | geometry and geography types, distance and "within" queries, spatial indexes |
+| `pgvector` | a `vector` type and nearest-neighbour search for AI embeddings (**Beyond 7**) |
+| `pg_trgm` | trigram similarity for fuzzy `LIKE` and typo-tolerant search |
+| `pg_stat_statements` | statistics for every query shape (**Practice 6**) |
+| `citext` | case-insensitive text |
+| `pg_cron` | scheduled jobs inside the database |
+| `postgres_fdw` | query tables in another PostgreSQL server as if they were local |
+
+## LISTEN and NOTIFY
+
+A lightweight message channel through the database:
+
+```sql
+LISTEN loans_changed;                              -- session 1 (your app)
+NOTIFY loans_changed, '{"loan": 16}';              -- session 2, or a trigger
+-- session 1 receives: Asynchronous notification "loans_changed" with payload ...
+```
+
+Notifications are sent on commit, so listeners never hear about rolled-back changes. Good for cache busting and live dashboards; not a durable queue (a listener that's offline misses messages).
+
+<Callout kind="note" title="And there's more">
+<code>RETURNING</code> on every write, <code>MERGE</code>, <code>FILTER</code> on aggregates, <code>DISTINCT ON</code>, <code>LATERAL</code> joins, transactional DDL (a failed migration rolls back cleanly), and <code>COPY</code> for fast bulk loads.
+</Callout>
+
+## Try it
+
+SQLite has no range types, so the playground shows the rule you'd hand to an exclusion constraint. Two ranges `[s1, e1)` and `[s2, e2)` overlap exactly when `s1 < e2 AND s2 < e1`. Run the query: it finds whether a new booking for Study A from 10:30 to 12:00 clashes.
+
+<Sql title="The overlap test" setup={ROOMS} sql={`SELECT * FROM bookings
+WHERE room = 'Study A'
+  AND starts < '2026-12-22 12:00'      -- existing start < new end
+  AND '2026-12-22 10:30' < ends;       -- new start < existing end`} />
+
+## Challenges
+
+<SqlCh setup={ROOMS} ask="Imitate the exclusion constraint: create a BEFORE INSERT trigger named no_overlap on bookings that aborts with 'room already booked' when the new row overlaps an existing booking for the same room. Then insert Study A from 11:00 to 13:00 (allowed: it touches but doesn't overlap). The check looks for the trigger and counts Study A's bookings." sol={`CREATE TRIGGER no_overlap BEFORE INSERT ON bookings
+FOR EACH ROW WHEN EXISTS (
+  SELECT 1 FROM bookings b WHERE b.room = NEW.room AND b.starts < NEW.ends AND NEW.starts < b.ends)
+BEGIN
+  SELECT RAISE(ABORT, 'room already booked');
+END;
+INSERT INTO bookings (room, starts, ends) VALUES ('Study A', '2026-12-22 11:00', '2026-12-22 13:00');`} check={`SELECT (SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'no_overlap') AS has_trigger, COUNT(*) AS study_a_bookings FROM bookings WHERE room = 'Study A';`} start={`INSERT INTO bookings (room, starts, ends) VALUES ('Study A', '2026-12-22 11:00', '2026-12-22 13:00');`} />
+
+<SqlCh ask="Add a generated column loan_days to loans: the whole number of days between loaned and returned, NULL while the book is out. Use CAST(julianday(returned) - julianday(loaned) AS INTEGER) and VIRTUAL. The check lists loans 1 to 3." sol={`ALTER TABLE loans ADD COLUMN loan_days INTEGER
+  GENERATED ALWAYS AS (CAST(julianday(returned) - julianday(loaned) AS INTEGER)) VIRTUAL;`} check={`SELECT id, loaned, returned, loan_days FROM loans WHERE id <= 3 ORDER BY id;`} start={`SELECT id, loaned, returned FROM loans;`} />
+
+<SqlCh ask="Create a partial index named idx_short_books on books(title) that covers only books with exactly one copy, then check that SQLite lists it. The check reads the index from sqlite_master." sol={`CREATE INDEX idx_short_books ON books (title) WHERE copies = 1;`} check={`SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND name = 'idx_short_books';`} start={`CREATE INDEX idx_short_books ON books (title);
+DROP INDEX idx_short_books;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What does EXCLUDE USING gist (room WITH =, during WITH &&) guarantee?", ["Rooms are unique", "No two rows with the same room have overlapping time ranges", "Bookings are sorted", "Ranges are never empty"], 1, "It's a generalised unique constraint: the pair of operators says what counts as a clash."],
+  ["Do the ranges [09:00, 11:00) and [11:00, 13:00) overlap?", ["Yes", "No, the first excludes 11:00", "Only for dates", "It depends on the time zone"], 1, "Half-open ranges make back-to-back bookings legal, which is almost always what you want."],
+  ["When is a partial index a good idea?", ["When every row matches", "When queries target a small, well-defined subset, like open loans", "Never in PostgreSQL", "Only for primary keys"], 1, "The index holds only matching rows, so it's small and quick to keep up to date."],
+  ["What is pgvector for?", ["Spatial maps", "Storing embeddings and finding nearest neighbours", "Compressing tables", "Running cron jobs"], 1, "It adds a vector type and similarity search, used for AI and semantic search."],
+  ["A transaction runs NOTIFY then rolls back. Do listeners get the message?", ["Yes, immediately", "No: notifications are delivered only on commit", "Yes, after a delay", "Only if they LISTEN again"], 1, "Notifications are transactional, so nobody hears about a change that never happened."],
+]} />
+
+## Exercises
+
+### 1. Arrays or a table?
+
+Books have tags. Members also need to follow tags and get notified about new books with them. Array column or junction table? Why?
+
+<details>
+<summary>Show the answer</summary>
+
+A `tags` table with a junction table. Once a tag is something members can follow, it needs its own identity and foreign keys from `member_follows`. Arrays suit plain labels that nothing else refers to.
+
+</details>
+
+### 2. Hotel stays
+
+Write a PostgreSQL table for hotel stays where a room can't be double-booked, using a `daterange` from check-in to check-out.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+CREATE TABLE stays (
+  id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  room   int NOT NULL,
+  nights daterange NOT NULL CHECK (NOT isempty(nights)),
+  EXCLUDE USING gist (room WITH =, nights WITH &&)
+);
+INSERT INTO stays (room, nights) VALUES (12, daterange('2026-12-24', '2026-12-27'));
+```
+
+`daterange(a, b)` is `[a, b)` by default: the check-out day is free for the next guest.
+
+</details>
+
+### 3. Pick the index
+
+The app runs `SELECT * FROM members WHERE lower(email) = lower($1)` on every login. What index helps, and why doesn't a plain index on `email` work?
+
+<details>
+<summary>Show the answer</summary>
+
+`CREATE INDEX ON members (lower(email));`. A plain index stores `email` as written; the query compares `lower(email)`, which the index doesn't contain, so the planner can't use it. Alternatively make the column `citext`.
+
+</details>
+
+## Build: room bookings that can never overlap
+
+In PostgreSQL, create a `rooms` table and a `bookings` table with a `tstzrange` and an exclusion constraint. Open two psql sessions, start a transaction in each, insert overlapping bookings in both, and commit. Watch the second one wait and then fail. Add a `LISTEN bookings` session and a trigger that sends `NOTIFY bookings` with the new booking's room.

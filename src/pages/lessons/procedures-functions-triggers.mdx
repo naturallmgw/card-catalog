@@ -1,0 +1,255 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Procedures, functions and triggers"
+track: d
+module: d2
+meta: "about 55 minutes · MySQL and PL/pgSQL side by side · live playground with triggers · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Databases can run code: stored procedures you call, functions you use inside queries, and triggers that fire on their own when rows change. Learn to write each in MySQL and in PostgreSQL's PL/pgSQL, build an audit trigger that records every change to loans, and weigh the old argument about when logic belongs in the database and when it belongs in your app."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const AUDIT = `CREATE TABLE loan_log (
+  id INTEGER PRIMARY KEY, loan_id INTEGER, action TEXT,
+  old_returned TEXT, new_returned TEXT, at TEXT DEFAULT (datetime('now'))
+);`;
+
+## The picture
+
+<Fig name="d2-trigger" wide caption="A trigger is code the database runs automatically when a table changes. Here, every UPDATE on loans also writes a row to loan_log, in the same transaction, whichever program made the change." />
+
+Three ideas carry this lesson:
+
+1. **Procedures are called; functions return values; triggers fire by themselves.** All three live in the database and run inside it.
+2. **Triggers run inside the change's transaction.** If the change rolls back, so does everything the trigger did.
+3. **Put logic in the database when it must hold for every writer** (audit, integrity) **and keep business workflows in the app**, where they're easier to test, version and read.
+
+## Stored functions
+
+A function takes arguments, returns a value, and can be used in any query.
+
+```sql
+-- PostgreSQL (SQL-language function)
+CREATE FUNCTION days_out(loaned date, returned date) RETURNS integer
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT COALESCE(returned, CURRENT_DATE) - loaned
+$$;
+SELECT id, days_out(loaned, returned) FROM loans;
+
+-- MySQL
+DELIMITER //
+CREATE FUNCTION days_out(loaned DATE, returned DATE) RETURNS INT DETERMINISTIC
+BEGIN
+  RETURN DATEDIFF(COALESCE(returned, CURDATE()), loaned);
+END //
+DELIMITER ;
+```
+
+`DELIMITER` is a mysql-client trick: it changes the statement terminator so the `;` inside the body doesn't end the CREATE early. PostgreSQL uses `$$ … $$` quoting for bodies instead.
+
+Mark functions as `IMMUTABLE` (PostgreSQL) or `DETERMINISTIC` (MySQL) only if the same inputs always give the same output. Ours reads today's date, so strictly it's `STABLE`, not `IMMUTABLE`: a wrong label lets the planner cache wrong results.
+
+## Stored procedures
+
+A procedure is called on its own and can run several statements, with control flow:
+
+```sql
+-- PostgreSQL 11+
+CREATE PROCEDURE lend(p_book bigint, p_member bigint)
+LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE books SET copies = copies - 1 WHERE id = p_book AND copies > 0;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'No copy of book % is available', p_book;
+  END IF;
+  INSERT INTO loans (book_id, member_id, loaned) VALUES (p_book, p_member, CURRENT_DATE);
+END $$;
+CALL lend(7, 6);
+
+-- MySQL
+DELIMITER //
+CREATE PROCEDURE lend(IN p_book INT, IN p_member INT)
+BEGIN
+  UPDATE books SET copies = copies - 1 WHERE id = p_book AND copies > 0;
+  IF ROW_COUNT() = 0 THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'No copy available';
+  END IF;
+  INSERT INTO loans (book_id, member_id, loaned) VALUES (p_book, p_member, CURDATE());
+END //
+DELIMITER ;
+CALL lend(7, 6);
+```
+
+PL/pgSQL and MySQL's procedure language both have variables (`DECLARE`), `IF`, loops and error handling. PostgreSQL also runs functions written in Python, JavaScript and others through extensions. SQLite has no stored procedures; you write the logic in the app that embeds it.
+
+## Triggers
+
+A trigger runs a body **before** or **after** an `INSERT`, `UPDATE` or `DELETE`, usually **for each row**. Inside, `OLD` is the row before the change and `NEW` the row after.
+
+```sql
+-- SQLite (runs in the playground)
+CREATE TRIGGER loans_audit AFTER UPDATE ON loans
+FOR EACH ROW
+BEGIN
+  INSERT INTO loan_log (loan_id, action, old_returned, new_returned)
+  VALUES (OLD.id, 'update', OLD.returned, NEW.returned);
+END;
+
+-- PostgreSQL: the body is a function returning trigger
+CREATE FUNCTION loans_audit_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO loan_log (loan_id, action, old_returned, new_returned)
+  VALUES (OLD.id, TG_OP, OLD.returned, NEW.returned);
+  RETURN NEW;
+END $$;
+CREATE TRIGGER loans_audit AFTER UPDATE ON loans
+FOR EACH ROW EXECUTE FUNCTION loans_audit_fn();
+
+-- MySQL
+CREATE TRIGGER loans_audit AFTER UPDATE ON loans
+FOR EACH ROW
+  INSERT INTO loan_log (loan_id, action, old_returned, new_returned)
+  VALUES (OLD.id, 'update', OLD.returned, NEW.returned);
+```
+
+### BEFORE triggers change or refuse the row
+
+```sql
+-- SQLite: refuse a return date before the loan date
+CREATE TRIGGER loans_check BEFORE UPDATE OF returned ON loans
+WHEN NEW.returned < NEW.loaned
+BEGIN
+  SELECT RAISE(ABORT, 'returned before loaned');
+END;
+```
+
+In PostgreSQL and MySQL, a BEFORE trigger can also modify `NEW` (for example, trim a name or set `updated_at`) before the row is stored.
+
+## Database or app?
+
+| Put it in the database | Keep it in the app |
+|---|---|
+| Audit logs every writer must produce | Multi-step workflows (send email, call a payment API) |
+| Integrity rules a constraint can't express | Rules that change every sprint |
+| `updated_at` timestamps | Anything that needs logs, tests and code review the app already has |
+| Heavy data work close to the data (big batch reports) | Logic shared with clients or other services |
+
+<Callout kind="warn" title="Trigger pitfalls">
+Triggers are invisible from the app: a simple UPDATE can do surprising extra work. They can cascade (a trigger's change fires another trigger), they slow every write to the table, and bulk loads run them once per row. Keep them small, name them clearly, and document them next to the schema.
+</Callout>
+
+## Try it
+
+The playground adds an empty `loan_log` table. Run the script: it creates the audit trigger, returns two books, and reads the log.
+
+<Sql title="An audit trigger" setup={AUDIT} sql={`CREATE TRIGGER loans_audit AFTER UPDATE ON loans
+FOR EACH ROW
+BEGIN
+  INSERT INTO loan_log (loan_id, action, old_returned, new_returned)
+  VALUES (OLD.id, 'update', OLD.returned, NEW.returned);
+END;
+
+UPDATE loans SET returned = '2026-12-20' WHERE id = 9;
+UPDATE loans SET returned = '2026-12-21' WHERE id = 4;
+
+SELECT loan_id, action, old_returned, new_returned FROM loan_log;`} />
+
+Then add the BEFORE trigger above and try `UPDATE loans SET returned = '2020-01-01' WHERE id = 7`.
+
+## Challenges
+
+<SqlCh setup={AUDIT} ask="Create a trigger named loans_delete_audit that writes a row (loan_id, action 'delete', old_returned) to loan_log whenever a loan is deleted. Then delete loan 1. The check reads loan_log." sol={`CREATE TRIGGER loans_delete_audit AFTER DELETE ON loans
+FOR EACH ROW
+BEGIN
+  INSERT INTO loan_log (loan_id, action, old_returned) VALUES (OLD.id, 'delete', OLD.returned);
+END;
+DELETE FROM loans WHERE id = 1;`} check={`SELECT loan_id, action, old_returned FROM loan_log;`} start={`CREATE TRIGGER loans_delete_audit AFTER DELETE ON loans
+FOR EACH ROW
+BEGIN
+  -- write the log row here
+END;
+DELETE FROM loans WHERE id = 1;`} />
+
+<SqlCh ask="Create a trigger that lowers a book's copies by 1 whenever a loan for it is inserted. Then insert a loan of book 3 for member 6 on '2026-12-22'. The check reads book 3's copies." sol={`CREATE TRIGGER loan_takes_copy AFTER INSERT ON loans
+FOR EACH ROW
+BEGIN
+  UPDATE books SET copies = copies - 1 WHERE id = NEW.book_id;
+END;
+INSERT INTO loans (book_id, member_id, loaned) VALUES (3, 6, '2026-12-22');`} check={`SELECT id, copies FROM books WHERE id = 3;`} start={`INSERT INTO loans (book_id, member_id, loaned) VALUES (3, 6, '2026-12-22');`} />
+
+<SqlCh ask="Create a BEFORE INSERT trigger on members that refuses names that are empty after trimming, using RAISE(ABORT, 'name required'). Then add a member named 'Joy Das' (allowed). The check lists the members' names." sol={`CREATE TRIGGER members_name_check BEFORE INSERT ON members
+FOR EACH ROW WHEN trim(NEW.name) = ''
+BEGIN
+  SELECT RAISE(ABORT, 'name required');
+END;
+INSERT INTO members (name) VALUES ('Joy Das');`} check={`SELECT name FROM members ORDER BY id;`} start={`-- create the trigger, then:
+INSERT INTO members (name) VALUES ('');`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What's the main difference between a stored function and a stored procedure?", ["Functions are faster", "A function returns a value usable in queries; a procedure is CALLed and can run a series of statements", "Procedures can't take arguments", "There is none"], 1, "You SELECT a function's result inside a query; you CALL a procedure as a statement of its own."],
+  ["An UPDATE fires an AFTER trigger that writes an audit row, then the transaction is rolled back. Is the audit row kept?", ["Yes", "No: the trigger ran in the same transaction", "Only in MySQL", "Only if the trigger commits"], 1, "Trigger work is part of the statement that fired it, so it rolls back with it."],
+  ["Inside an UPDATE trigger, what are OLD and NEW?", ["Two tables", "The row before and after the change", "The previous and next statements", "Timestamps"], 1, "OLD holds the values before the change, NEW the values after. INSERT triggers have only NEW, DELETE triggers only OLD."],
+  ["What does DELIMITER // do in the mysql client?", ["Starts a comment", "Changes the statement terminator so the ; inside a procedure body doesn't end the CREATE", "Defines a procedure", "Runs a script"], 1, "It's an instruction to the client, not SQL. PostgreSQL uses $$ quoting instead."],
+  ["Which is the best candidate for a trigger?", ["Sending a welcome email", "Calling a payment API", "Recording every change to a table for auditing", "Choosing a discount based on marketing rules"], 2, "Auditing must happen for every writer, and it's purely about the data. External calls and fast-changing business rules belong in the app."],
+]} />
+
+## Exercises
+
+### 1. An updated_at column
+
+Write a trigger in PostgreSQL that sets `updated_at` to the current time whenever a row of `books` is updated.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+ALTER TABLE books ADD COLUMN updated_at timestamptz;
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.updated_at := now();
+  RETURN NEW;
+END $$;
+CREATE TRIGGER books_touch BEFORE UPDATE ON books
+FOR EACH ROW EXECUTE FUNCTION touch();
+```
+
+It must be BEFORE, because it changes `NEW` before the row is stored.
+
+</details>
+
+### 2. Spot the problem
+
+A trigger on `loans` sends an HTTP request to a notification service for every insert (through a database extension). What can go wrong?
+
+<details>
+<summary>Show the answer</summary>
+
+The request runs inside the transaction: if the service is slow, every insert is slow and holds locks; if the transaction then rolls back, the notification was still sent for a loan that never existed. Better: write a row to an `outbox` table in the trigger (or the app), and let a separate worker send notifications after commit.
+
+</details>
+
+### 3. A function you can query
+
+Write a PostgreSQL SQL function `member_loans(p_member bigint) RETURNS bigint` that returns how many loans a member has, and use it to list every member with their count.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+CREATE FUNCTION member_loans(p_member bigint) RETURNS bigint
+LANGUAGE sql STABLE AS $$ SELECT COUNT(*) FROM loans WHERE member_id = p_member $$;
+SELECT name, member_loans(id) FROM members;
+```
+
+It works, but it runs one query per member. A LEFT JOIN with GROUP BY is one query: functions that query tables can hide an N+1 problem (**Design 8**).
+
+</details>
+
+## Build: an audit trigger for loans
+
+On your own PostgreSQL or MySQL, create `loan_log` and triggers that record every INSERT, UPDATE and DELETE on `loans`, with who did it (`current_user` / `CURRENT_USER()`) and when. Make changes from two different database users and read the log. Then roll a change back and confirm the log row disappears with it.

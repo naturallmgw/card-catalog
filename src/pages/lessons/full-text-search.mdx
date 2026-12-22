@@ -1,0 +1,194 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Full-text search"
+track: d
+module: d5
+meta: "about 50 minutes · MySQL FULLTEXT, PostgreSQL tsvector, SQLite FTS · live search playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "LIKE '%word%' reads every row and can't tell 'wizards' from 'wizard'. Real search splits text into words, reduces them to stems, keeps an inverted index from word to rows, and ranks the results. Learn how MySQL, PostgreSQL and SQLite each do it, run a search box over book summaries, and know when to move to a search engine."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const FTS = `CREATE VIRTUAL TABLE book_text USING fts4(title, summary, tokenize=porter);
+INSERT INTO book_text (docid, title, summary) VALUES
+ (1,'Beloved','A formerly enslaved woman in Ohio is haunted by the ghost of her daughter'),
+ (2,'Song of Solomon','A young man searches for gold and finds the story of his family'),
+ (3,'One Hundred Years of Solitude','Seven generations of one family in the town of Macondo, full of magic and war'),
+ (4,'Love in the Time of Cholera','A man waits fifty years for the woman he loves'),
+ (5,'Gitanjali','Song offerings: short poems of devotion and longing'),
+ (6,'The Home and the World','A wife, her husband and a nationalist leader in Bengal during the Swadeshi movement'),
+ (7,'A Wizard of Earthsea','A young wizard learns magic and must hunt the shadow he released'),
+ (8,'The Left Hand of Darkness','An envoy visits a cold planet whose people have no fixed gender'),
+ (9,'The Dispossessed','A physicist travels between two worlds, one rich and one anarchist'),
+ (10,'Things Fall Apart','A proud wrestler and the arrival of colonial rule in his village'),
+ (11,'Kafka on the Shore','A runaway boy and an old man who talks to cats follow strange paths'),
+ (12,'Norwegian Wood','A student in Tokyo remembers love and loss in the late sixties'),
+ (13,'Nondito Noroke','A family in Dhaka and the sister they could not protect'),
+ (14,'Moyurakkhi','Himu walks the streets of Dhaka and dreams of a river'),
+ (15,'Pride and Prejudice','Elizabeth Bennet and Mr Darcy misjudge each other and fall in love'),
+ (16,'Sultana''s Dream','A woman dreams of Ladyland, where women rule with science'),
+ (17,'Beowulf','A hero fights the monster Grendel, its mother and a dragon');`;
+
+## The picture
+
+<Fig name="d5-fts" wide caption="Text is split into words, each word is reduced to a stem, and an inverted index maps every stem to the rows that contain it. A search looks up stems, not rows." />
+
+Three ideas carry this lesson:
+
+1. **An inverted index maps words to rows**, like the index at the back of a book. A search reads a few index entries instead of every row.
+2. **Text is normalised before indexing:** lower case, stop words dropped, words cut to stems (`loves`, `loved`, `loving` → `love`). The query goes through the same steps.
+3. **Search ranks; WHERE filters.** Full-text search gives a relevance score, so the best match comes first.
+
+## Why not LIKE?
+
+```sql
+SELECT title FROM books WHERE summary LIKE '%wizard%';
+```
+
+A leading `%` can't use a B-tree index, so every row is read. It also misses `wizards` when you type `wizard` only by luck, can't find `loved` for `love`, can't rank, and matches inside words (`%art%` matches `party`).
+
+## PostgreSQL: tsvector and tsquery
+
+```sql
+SELECT to_tsvector('english', 'A young wizard learns magic');
+-- 'learn':4 'magic':5 'wizard':3 'young':2
+
+SELECT title FROM books
+WHERE to_tsvector('english', title || ' ' || summary) @@ to_tsquery('english', 'wizard & magic');
+```
+
+Make it fast with a stored column and a GIN index:
+
+```sql
+ALTER TABLE books ADD COLUMN search tsvector
+  GENERATED ALWAYS AS (
+    setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
+    setweight(to_tsvector('english', coalesce(summary, '')), 'B')) STORED;
+CREATE INDEX books_search ON books USING GIN (search);
+
+SELECT title, ts_rank(search, q) AS rank
+FROM books, websearch_to_tsquery('english', 'young wizard -dragon') AS q
+WHERE search @@ q
+ORDER BY rank DESC LIMIT 10;
+```
+
+`websearch_to_tsquery` understands what people type in a search box: quotes for phrases, `-` to exclude, `or`. Weights make a title match count more than a summary match. `ts_headline` returns a snippet with the matches marked.
+
+## MySQL: FULLTEXT
+
+```sql
+ALTER TABLE books ADD FULLTEXT INDEX ft_books (title, summary);
+
+SELECT title, MATCH(title, summary) AGAINST ('young wizard') AS score
+FROM books
+WHERE MATCH(title, summary) AGAINST ('young wizard')       -- natural language mode, ranked
+ORDER BY score DESC;
+
+SELECT title FROM books
+WHERE MATCH(title, summary) AGAINST ('+wizard -dragon "young man"' IN BOOLEAN MODE);
+```
+
+InnoDB FULLTEXT has no stemming in English (it matches whole words), ignores words shorter than 3 characters by default (`innodb_ft_min_token_size`) and has a stop-word list. For Chinese, Japanese and Korean use the `ngram` parser.
+
+## SQLite: FTS virtual tables
+
+SQLite keeps the inverted index in a virtual table. FTS5 is the newest; the playground's build has FTS4, which works the same way for what we need:
+
+```sql
+CREATE VIRTUAL TABLE book_text USING fts4(title, summary, tokenize=porter);
+SELECT title FROM book_text WHERE book_text MATCH 'wizard';
+```
+
+`porter` is the Porter stemmer for English. Queries support `OR`, `NOT`, `"phrases"`, prefix `wiz*`, `title:word` for one column and `NEAR/3` for words close together. `snippet()` returns highlighted text.
+
+## Stemming and languages
+
+Stemming rules are per language: English `running` → `run`, but Bengali or Japanese need different rules or n-gram tokenisers. PostgreSQL ships configurations for about 30 languages (`\dF` lists them); pick one per column or store the language per row. Mixed-language text is where database search starts to strain.
+
+## When to move to a search engine
+
+Database full-text search is great for a search box over thousands to millions of rows in one language. Move to Elasticsearch, OpenSearch, Meilisearch or Typesense (**Beyond 5**) when you need typo tolerance, autocomplete as you type, facets ("Fiction (42)"), synonyms, many languages, or heavy search traffic that you don't want on your main database.
+
+<Callout kind="tip" title="Search the summary, filter in SQL">
+Even with full-text search, most real queries combine a text match with ordinary filters: genre, year, in stock. In PostgreSQL both run in one query; with an external engine you copy those fields into the search index too.
+</Callout>
+
+## Try it
+
+The playground has a `book_text` FTS table with every book's title and a one-line summary, indexed with the Porter stemmer. Try `haunting` (matches `haunted`), `famil*`, `title:love`, `dream NOT science` and `"young wizard"`.
+
+<Sql title="A search box" setup={FTS} sql={`SELECT docid, title, snippet(book_text) AS match
+FROM book_text
+WHERE book_text MATCH 'loves'
+ORDER BY docid;`} />
+
+`docid` is the book's id, so you can join back to `books` for the author or copies.
+
+## Challenges
+
+<SqlCh setup={FTS} ask="Find every book whose title or summary mentions Dhaka. Show docid and title, ordered by docid." sol={`SELECT docid, title FROM book_text WHERE book_text MATCH 'dhaka' ORDER BY docid;`} start={`SELECT docid, title FROM book_text WHERE summary LIKE '%Dhaka%' AND title LIKE '%Dhaka%';`} />
+
+<SqlCh setup={FTS} ask="Find books that mention a dream or dreams but not science. Show docid and title." sol={`SELECT docid, title FROM book_text WHERE book_text MATCH 'dream NOT science';`} start={`SELECT docid, title FROM book_text WHERE book_text MATCH 'dream';`} />
+
+<SqlCh setup={FTS} ask="Join the search to books: for a search on 'magic', show the book title, the author's name and the copies, ordered by title." sol={`SELECT b.title, a.name, b.copies
+FROM book_text t JOIN books b ON b.id = t.docid LEFT JOIN authors a ON a.id = b.author_id
+WHERE book_text MATCH 'magic' ORDER BY b.title;`} ordered start={`SELECT docid FROM book_text WHERE book_text MATCH 'magic';`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What does an inverted index map?", ["Rows to columns", "Each word (stem) to the rows that contain it", "Primary keys to pages", "Tables to files"], 1, "Like a book's index: word, then where it appears."],
+  ["Why does WHERE summary LIKE '%wizard%' get slow on a large table?", ["LIKE is deprecated", "A leading % can't use a B-tree index, so every row is read", "It locks the table", "It sorts the results"], 1, "A B-tree index helps only when the start of the value is known."],
+  ["What does stemming do?", ["Removes HTML", "Reduces words to a common root so loves, loved and loving all match love", "Translates text", "Counts words"], 1, "The same stemmer runs on the documents and on the query."],
+  ["In PostgreSQL, which index type is usually used for a tsvector column?", ["B-tree", "Hash", "GIN", "BRIN"], 2, "GIN, the generalised inverted index, is built for values that contain many keys, like words in a document."],
+  ["Which need most clearly calls for a dedicated search engine?", ["Searching 2,000 titles", "Typo tolerance, facets and autocomplete across many languages", "Exact match on an ISBN", "Counting loans"], 1, "Databases do solid basic search. Fuzzy matching, facets and heavy search traffic are what search engines are built for."],
+]} />
+
+## Exercises
+
+### 1. A search column for PostgreSQL
+
+Write the PostgreSQL statements that add a generated `tsvector` column over `title` (weight A) and `summary` (weight B) and index it.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+ALTER TABLE books ADD COLUMN search tsvector GENERATED ALWAYS AS (
+  setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
+  setweight(to_tsvector('english', coalesce(summary, '')), 'B')) STORED;
+CREATE INDEX books_search ON books USING GIN (search);
+```
+
+`coalesce` matters: `'text' || NULL` is NULL, which would erase the whole vector.
+
+</details>
+
+### 2. Why no results?
+
+In MySQL, `MATCH(title) AGAINST ('Oz')` finds nothing although a book is called "The Wizard of Oz". Why?
+
+<details>
+<summary>Show the answer</summary>
+
+InnoDB's full-text index ignores words shorter than `innodb_ft_min_token_size`, which is 3 by default, so "Oz" was never indexed. Lower the setting and rebuild the index (`OPTIMIZE TABLE` or drop and recreate it).
+
+</details>
+
+### 3. Ranking with weights
+
+Two books match 'shadow': one has it in the title, the other only in the summary. With the weighted column from exercise 1 and `ts_rank`, which comes first, and why?
+
+<details>
+<summary>Show the answer</summary>
+
+The title match. `ts_rank` multiplies matches by their weight (by default A = 1.0, B = 0.4), so a word in an A-weighted part scores higher.
+
+</details>
+
+## Build: a search box over book titles and summaries
+
+Add a `summary` column to your own `books` table in PostgreSQL or MySQL, fill it for 20 or more books, add the full-text index, and write the one query a search box would run: ranked, limited to 10, with a highlighted snippet. Try five searches a reader might type, including a phrase and an exclusion.
