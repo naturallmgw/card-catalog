@@ -1,0 +1,187 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "SQL injection and security"
+track: p
+module: p2
+meta: "about 55 minutes · how SQL and NoSQL injection work, parameterised queries, allow-lists for names, least privilege, encryption in transit and at rest, keeping secrets out of code · injection playgrounds in SQL and MongoDB · 3 challenges · 5-question quiz · 3 exercises"
+lede: "SQL injection has topped vulnerability lists for over twenty years, and it is entirely preventable. Learn how pasting user input into a query lets an attacker rewrite it, why parameterised queries stop it completely, how the same attack works against MongoDB, and the other layers that protect a database: least privilege, encryption, and keeping secrets out of your code."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Mongo from '../../components/Mongo.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const USERS = `CREATE TABLE users (
+  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+  password_hash TEXT NOT NULL, is_admin INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO users VALUES (1, 'admin', 'pbkdf2$9f1c', 1), (2, 'ayesha', 'pbkdf2$41aa', 0), (3, 'tanvir', 'pbkdf2$07be', 0);`;
+
+export const MUSERS = `db.users.insertMany([
+  { _id: 1, name: "admin", passwordHash: "pbkdf2$9f1c", admin: true },
+  { _id: 2, name: "ayesha", passwordHash: "pbkdf2$41aa", admin: false }
+])`;
+
+## The picture
+
+<Fig name="p2-injection" wide caption="On the left, the input is pasted into the SQL text, so its quote ends the string and the rest becomes part of the query. On the right, the SQL has a placeholder and the input travels separately, so the database treats every character as data." />
+
+Three ideas carry this lesson:
+
+1. **Injection happens when data becomes code.** Any time user input is pasted into query text, the user can change the query.
+2. **Parameters fix it completely.** With placeholders, the query's structure is fixed before any value arrives. Escaping by hand is fragile; don't rely on it.
+3. **Defence in depth.** Even with safe queries, give the app the least privilege it needs, encrypt connections and data, and keep secrets out of code.
+
+## How SQL injection works
+
+A login check written like this:
+
+```js
+const sql = "SELECT id FROM users WHERE name = '" + name + "' AND password_hash = '" + hash + "'";
+```
+
+If someone types `admin' --` as the name, the query becomes:
+
+```sql
+SELECT id FROM users WHERE name = 'admin' --' AND password_hash = '...'
+```
+
+The quote closes the string, and `--` turns the password check into a comment. Other inputs read data (`' UNION SELECT name, password_hash FROM users --`), change it, or, where the driver allows several statements at once, drop tables. Attackers automate this with tools that try thousands of inputs on every field.
+
+## The fix: parameterised queries
+
+```js
+const { rows } = await pool.query(
+  "SELECT id FROM users WHERE name = $1 AND password_hash = $2", [name, hash]);
+```
+
+The database receives the SQL with placeholders, parses it, and only then gets the values. Nothing in a value can change the structure. Every driver supports this (**Practice 1**), and ORMs and query builders use it for you (**Practice 3**).
+
+Two things placeholders can't do: table or column names and keywords such as `ASC`. For those, map user choices to a fixed **allow-list** in code. Watch out for raw-SQL escape hatches in ORMs (`raw`, `$queryRawUnsafe`, `FromSqlRaw` with string concatenation) and dynamic SQL inside stored procedures (`EXECUTE 'SELECT ... ' || input`): the same rule applies there.
+
+## NoSQL injection
+
+MongoDB has no SQL, but the same idea works on query objects. If an API passes the JSON body straight into a filter:
+
+```js
+db.users.findOne({ name: req.body.name, passwordHash: req.body.passwordHash })
+```
+
+then a body of `{"name": "admin", "passwordHash": {"$ne": null}}` turns the password check into "any password that isn't null". Fixes: validate types (the password must be a string), strip keys starting with `$` from user input, and avoid `$where` and server-side JavaScript with user input.
+
+## Least privilege
+
+Connect the app as a user that can do only what the app needs (**Design 3**): usually `SELECT`, `INSERT`, `UPDATE` and `DELETE` on its own tables, never `DROP`, `GRANT` or superuser. Use a separate account for migrations. Read-only reporting gets a read-only user on a replica. Then even a successful injection can do less damage.
+
+Views and row-level security limit what a user can see: a view that exposes only some columns, or PostgreSQL policies that show each tenant only its rows.
+
+## Encryption and secrets
+
+- **In transit:** require TLS between app and database (`sslmode=require` or `verify-full` in PostgreSQL, `require_secure_transport` in MySQL). Managed services enable it by default.
+- **At rest:** disk or tablespace encryption (most cloud databases encrypt storage by default), encrypted backups, and for very sensitive fields, encryption in the application or with features such as MongoDB's Queryable Encryption.
+- **Passwords of your users:** never store them; store a slow, salted hash (Argon2, bcrypt, scrypt or PBKDF2) and compare hashes.
+- **Your own secrets:** connection strings and keys go in environment variables or a secrets manager, never in the repository. Scan commits for leaked secrets, and rotate any that leak.
+
+<Callout kind="tip" title="Audit and update">
+Turn on logging of failed logins and privilege changes, keep the database patched, and don't expose the database port to the internet: put it on a private network and let only the app servers reach it.
+</Callout>
+
+## Try it
+
+The first playground runs the query the unsafe login code builds when someone types `admin' --` as the name and any password. The second runs what a parameterised query effectively asks: a user whose name is that whole string.
+
+<Sql title="The injected login" setup={USERS} sql={`-- name typed: admin' --      password typed: anything
+SELECT id, name, is_admin FROM users
+WHERE name = 'admin' --' AND password_hash = 'pbkdf2$wrong'
+;`} />
+
+<Sql title="The same input as a parameter" setup={USERS} sql={`-- the whole input is one value; its quote is just a character
+SELECT id, name, is_admin FROM users
+WHERE name = 'admin'' --' AND password_hash = 'pbkdf2$wrong';`} />
+
+And the MongoDB version: a request body whose password is an operator object.
+
+<Mongo title="Operator injection" setup={MUSERS} code={`// body: { "name": "admin", "passwordHash": { "$ne": null } }
+db.users.findOne({ name: "admin", passwordHash: { $ne: null } })`} />
+
+## Challenges
+
+<SqlCh setup={USERS} ask="A reporting tool needs to list members' ids and cities, but must never see their names. Create a view named public_members over members that exposes only id and city. The check selects everything from the view, ordered by id." sol={`CREATE VIEW public_members AS SELECT id, city FROM members;`} check={`SELECT * FROM public_members ORDER BY id;`} start={`CREATE VIEW public_members AS SELECT * FROM members;`} />
+
+<JsCh ask="Write sanitize(input), which returns a deep copy of a JSON value with every object key that starts with $ removed, at any depth (arrays included). The check sanitises an attacker's login body and a nested search filter." sol={`function sanitize(input) {
+  if (Array.isArray(input)) return input.map(sanitize);
+  if (input && typeof input === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(input)) if (!k.startsWith("$")) out[k] = sanitize(v);
+    return out;
+  }
+  return input;
+}`} check={`return [
+  sanitize({ name: "admin", passwordHash: { $ne: null } }),
+  sanitize({ q: [{ title: "Dune" }, { $where: "1" }], tags: { $in: ["x"], ok: 1 } })
+];`} start={`function sanitize(input) {
+  const out = { ...input };
+  for (const k of Object.keys(out)) if (k.startsWith("$")) delete out[k];
+  return out;
+}`} />
+
+<JsCh ask="Sorting by a column the user picks can't use a placeholder. Write orderBy(field, dir) that returns an ORDER BY clause only from an allow-list: field 'title' maps to b.title, 'year' to b.year, 'author' to a.name; dir must be 'asc' or 'desc' (any case). Watch out for names every object inherits, such as toString. For anything else return the default 'ORDER BY b.title ASC'. The check tries five inputs, including an attack." sol={`function orderBy(field, dir) {
+  const cols = { title: "b.title", year: "b.year", author: "a.name" };
+  const d = String(dir).toLowerCase();
+  if (!Object.hasOwn(cols, field) || (d !== "asc" && d !== "desc")) return "ORDER BY b.title ASC";
+  return "ORDER BY " + cols[field] + " " + d.toUpperCase();
+}`} check={`return [orderBy("year", "desc"), orderBy("author", "ASC"), orderBy("title; DROP TABLE books", "asc"), orderBy("year", "desc, (SELECT 1)"), orderBy("toString", "asc")];`} start={`function orderBy(field, dir) {
+  return "ORDER BY " + field + " " + dir;
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What makes SQL injection possible?", ["Using MySQL", "Pasting user input into the SQL text, so it can change the query's structure", "Too many indexes", "Not using an ORM"], 1, "Data becomes code."],
+  ["Which fix stops SQL injection reliably?", ["Removing quotes from input", "Parameterised queries with placeholders", "A web firewall alone", "Hiding error messages"], 1, "The structure is fixed before the values arrive."],
+  ["How does NoSQL injection usually work in MongoDB?", ["Through SQL comments", "User input becomes an operator object such as { $ne: null } inside a filter", "Through indexes", "It can't happen"], 1, "Validate types and strip $ keys from input."],
+  ["What should the app's database account be allowed to do?", ["Everything, to avoid errors", "Only what the app needs, such as reading and writing its own tables", "Only DROP", "Create other users"], 1, "Least privilege limits the damage of any bug."],
+  ["How should users' passwords be stored?", ["In plain text", "Encrypted with a key in the code", "As a slow, salted hash such as bcrypt or Argon2", "Base64-encoded"], 2, "A hash can't be reversed, and slow hashing makes guessing expensive."],
+]} />
+
+## Exercises
+
+### 1. Spot the hole
+
+Which of these is safe? (a) `query("SELECT * FROM books WHERE id = " + parseInt(id))`, (b) `query("SELECT * FROM books WHERE title LIKE '%" + q + "%'")`, (c) `query("SELECT * FROM books WHERE title LIKE $1", ["%" + q + "%"])`.
+
+<details>
+<summary>Show the answer</summary>
+
+(a) happens to be safe because `parseInt` returns a number or NaN, but it's fragile and still worth a placeholder. (b) is injectable. (c) is safe: the wildcards are part of the value. (A user typing `%` or `_` can still widen the search; escape those if it matters.)
+
+</details>
+
+### 2. Error messages
+
+Your API returns the database's error text to the browser, for example "syntax error at or near 'OR'". Why is that a problem even after you fix injection?
+
+<details>
+<summary>Show the answer</summary>
+
+Error details tell attackers your database, table and column names, and help them shape attacks. Log the full error on the server and return a generic message with a reference id to the client.
+
+</details>
+
+### 3. Accounts for the library app
+
+Design database accounts for the library: the web app, the nightly report, the migration tool, and a developer on call. What can each do?
+
+<details>
+<summary>Show the answer</summary>
+
+Web app: SELECT, INSERT, UPDATE on loans, members and books (DELETE only where needed). Report: SELECT only, ideally on a replica. Migrations: create and alter tables, used only during deploys. Developer: read-only by default, with a time-limited, logged way to get more in an emergency. No one uses the superuser day to day.
+
+</details>
+
+## Build: break a deliberately unsafe login form, then fix it
+
+On your own machine, build a tiny login page backed by SQLite that concatenates the input into SQL. Log in as admin without the password, list all users with a UNION, then fix it with placeholders, hashed passwords (bcrypt or Argon2), a least-privilege account and generic error messages, and show that the same attacks now fail. Keep it on your machine only; never test attacks on systems you don't own.

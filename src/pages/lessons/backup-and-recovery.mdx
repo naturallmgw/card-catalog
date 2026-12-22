@@ -1,0 +1,184 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Backup and recovery"
+track: p
+module: p5
+meta: "about 55 minutes · mysqldump, pg_dump and mongodump, physical backups, point-in-time recovery from the log, recovery objectives, retention, testing that a restore actually works · a point-in-time restore simulator · 3 challenges · 5-question quiz · 3 exercises"
+lede: "A backup you have never restored is a hope, not a plan. Learn the two kinds of backup (logical dumps and physical copies), how continuous log archiving lets you restore to the second before a mistake, how to choose what to keep and for how long, and how to prove with a regular drill that your backups can bring the data back."
+---
+import Fig from '../../components/Fig.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Js from '../../components/Js.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="p5-pitr" wide caption="Point-in-time recovery. A full backup is taken on Sunday and the database's change log is archived continuously after it. When someone deletes rows by mistake on Wednesday at 14:03, you restore Sunday's backup and replay the log up to 14:02." />
+
+Three ideas carry this lesson:
+
+1. **Replicas are not backups.** A replica copies a mistaken `DELETE` within milliseconds; a backup lets you go back in time.
+2. **Full backup plus archived log equals any moment.** That's how point-in-time recovery works in PostgreSQL, MySQL, MongoDB and every managed service.
+3. **Test restores on a schedule.** Measure how long they take and check the data, or you don't know you have a backup.
+
+## Two goals first: RPO and RTO
+
+- **Recovery point objective (RPO):** how much data you can afford to lose, measured in time. Nightly dumps alone mean an RPO of up to 24 hours; log archiving brings it to seconds or minutes.
+- **Recovery time objective (RTO):** how long you can be down while restoring. Restoring a 2 TB dump can take many hours; a physical backup or a snapshot is much faster.
+
+Agree these with the people who own the data, then choose tools that meet them.
+
+## Logical backups: dumps
+
+A dump is SQL (or a compact archive) that recreates the schema and data:
+
+```bash
+mysqldump --single-transaction --routines --triggers library > library.sql
+pg_dump -Fc -d library -f library.dump        # custom format, restore with pg_restore
+mongodump --uri "$MONGO_URL" --db library --archive=library.archive --gzip
+```
+
+```bash
+mysql library < library.sql
+pg_restore -d library_restore --jobs 4 library.dump
+mongorestore --uri "$MONGO_URL" --archive=library.archive --gzip --nsFrom 'library.*' --nsTo 'library_restore.*'
+```
+
+`--single-transaction` (MySQL InnoDB) and pg_dump's own snapshot give a consistent copy without stopping writes. Dumps are portable across versions and let you restore a single table, but they are slow for large databases, and restoring rebuilds every index.
+
+## Physical backups and snapshots
+
+A physical backup copies the database's files: `pg_basebackup` or tools like pgBackRest and Barman for PostgreSQL, Percona XtraBackup or MySQL Enterprise Backup for MySQL, file-system or cloud disk snapshots for anything (with the database's help to make them consistent). They are much faster to take and restore at scale, but tied to the same major version and platform.
+
+## Point-in-time recovery
+
+Keep every piece of the change log after the last full backup:
+
+- PostgreSQL: `archive_mode = on` with `archive_command` (or pgBackRest/WAL-G) to ship WAL files to storage; restore with `recovery_target_time = '2026-12-16 14:02:00'`.
+- MySQL: keep binary logs, then replay with `mysqlbinlog --stop-datetime="2026-12-16 14:02:00" ... | mysql`.
+- MongoDB: the oplog, replayed with `mongorestore --oplogReplay --oplogLimit`, or continuous backups in Atlas or Ops Manager.
+
+Managed databases (**Practice 7**) do this for you with a setting such as "retain 7 days of point-in-time restore".
+
+## Where and how long
+
+Follow the **3-2-1** rule: three copies, on two kinds of storage, one off-site (another region or account). Encrypt backups and restrict who can delete them; ransomware goes after backups first, so use immutable storage (object lock) where you can. A typical retention: daily backups for 7 days, weekly for 4 weeks, monthly for 12 months, adjusted for legal requirements.
+
+<Callout kind="tip" title="The restore drill">
+Once a month, restore the latest backup into a fresh server automatically, run checks (row counts per table, a few known records, the application's own tests), record how long it took, and alert if anything fails. That turns "we have backups" into "we can restore in 40 minutes to any point in the last week".
+</Callout>
+
+## Try it
+
+The lab is a point-in-time restore in miniature: a snapshot of three loans, then a log of changes including an accidental delete of every open loan at 14:03. Restoring to 14:02 keeps the good changes and skips the mistake.
+
+<Js title="Point-in-time restore" code={`const snapshot = { 4: { book: 10, returned: null }, 7: { book: 12, returned: null }, 9: { book: 7, returned: null } };
+const log = [
+  { ts: "Mon 09:10", op: "insert", id: 11, row: { book: 8, returned: null } },
+  { ts: "Tue 16:45", op: "update", id: 7, set: { returned: "2026-12-15" } },
+  { ts: "Wed 11:20", op: "insert", id: 13, row: { book: 16, returned: null } },
+  { ts: "Wed 14:03", op: "delete-where", where: r => r.returned === null },   // the mistake
+  { ts: "Wed 14:10", op: "insert", id: 14, row: { book: 11, returned: null } },
+];
+const order = ["Mon", "Tue", "Wed", "Thu"];
+const key = ts => order.indexOf(ts.slice(0, 3)) * 10000 + Number(ts.slice(4, 6)) * 100 + Number(ts.slice(7, 9));
+
+function restore(until) {
+  const db = JSON.parse(JSON.stringify(snapshot));
+  for (const e of log) {
+    if (key(e.ts) > key(until)) break;
+    if (e.op === "insert") db[e.id] = { ...e.row };
+    if (e.op === "update") Object.assign(db[e.id], e.set);
+    if (e.op === "delete-where") for (const id of Object.keys(db)) if (e.where(db[id])) delete db[id];
+  }
+  return db;
+}
+const show = db => Object.entries(db).map(([id, r]) => "loan " + id + (r.returned ? " (returned)" : " (out)")).join(", ") || "(no loans)";
+print("now (after the mistake):", show(restore("Thu 00:00")));
+print("restore to Wed 14:02:   ", show(restore("Wed 14:02")));`} />
+
+Notice what's lost even so: loan 14, made at 14:10 after the mistake. In practice you restore to a separate server, then copy the deleted rows back into the live database, so later changes survive too.
+
+## Challenges
+
+<SqlCh ask="Part of a restore drill: write one query that returns two columns, tbl and n, with the row count of authors, books, members and loans (one row each, in that order), using UNION ALL. You'd run it on the original and on the restored copy and compare." sol={`SELECT 'authors' AS tbl, COUNT(*) AS n FROM authors
+UNION ALL SELECT 'books', COUNT(*) FROM books
+UNION ALL SELECT 'members', COUNT(*) FROM members
+UNION ALL SELECT 'loans', COUNT(*) FROM loans;`} ordered start={`SELECT 'books' AS tbl, COUNT(*) AS n FROM books;`} />
+
+<JsCh ask="Write restore(snapshot, log, until) for a key-value store: copy the snapshot (a plain object), then apply log entries in order while entry.ts is at most until (ts are numbers). Entries are {ts, op: 'set' or 'del', k, v}. Return the restored object; never change the snapshot itself." sol={`function restore(snapshot, log, until) {
+  const db = { ...snapshot };
+  for (const e of log) {
+    if (e.ts > until) break;
+    if (e.op === "set") db[e.k] = e.v;
+    if (e.op === "del") delete db[e.k];
+  }
+  return db;
+}`} check={`const snap = { a: 1, b: 2 };
+const log = [{ ts: 10, op: "set", k: "c", v: 3 }, { ts: 20, op: "del", k: "a" }, { ts: 30, op: "set", k: "b", v: 9 }, { ts: 40, op: "del", k: "b" }];
+return [restore(snap, log, 25), restore(snap, log, 35), restore(snap, log, 5), snap];`} start={`function restore(snapshot, log, until) {
+  for (const e of log) if (e.op === "set") snapshot[e.k] = e.v;
+  return snapshot;
+}`} />
+
+<JsCh ask="Write keep(backups, today) for a retention policy. backups are dates as 'YYYY-MM-DD' strings, today is one too. Keep a backup if it is less than 7 days old, or less than 28 days old and taken on a Sunday, or less than 365 days old and taken on the 1st of a month. Return the kept dates in their original order. Use Date with UTC ('T00:00:00Z') so time zones don't shift days." sol={`function keep(backups, today) {
+  const d = s => new Date(s + "T00:00:00Z");
+  const t = d(today);
+  return backups.filter(s => {
+    const age = (t - d(s)) / 864e5;
+    return age < 7 || (age < 28 && d(s).getUTCDay() === 0) || (age < 365 && s.endsWith("-01"));
+  });
+}`} check={`return keep(["2026-12-21", "2026-12-16", "2026-12-14", "2026-12-06", "2026-12-01", "2026-11-22", "2026-11-15", "2026-11-01", "2026-02-01", "2025-11-01"], "2026-12-22");`} start={`function keep(backups, today) {
+  return backups.slice(0, 7);
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Why isn't a replica a backup?", ["Replicas are slower", "A mistaken DELETE or corruption is copied to the replica almost immediately", "Replicas can't be read", "Replicas use different SQL"], 1, "Backups let you go back in time; replicas only keep up."],
+  ["What does point-in-time recovery need?", ["Only nightly dumps", "A full backup plus every piece of the change log since it", "A replica in another region", "A copy of the app's code"], 1, "Replay the WAL, binlog or oplog up to the chosen moment."],
+  ["What is the recovery point objective (RPO)?", ["How fast the restore runs", "How much data, in time, you can afford to lose", "The backup file's size", "The number of copies"], 1, "RTO is how long the restore may take."],
+  ["What's a weakness of logical dumps on a very large database?", ["They can't be restored", "Taking and especially restoring them is slow, since all indexes are rebuilt", "They aren't consistent", "They only work in MongoDB"], 1, "Physical backups and snapshots restore much faster at scale."],
+  ["How do you know your backups work?", ["The backup job reported success", "You restore them regularly, check the data and time the restore", "The files are large", "The cloud provider says so"], 1, "Only a tested restore counts."],
+]} />
+
+## Exercises
+
+### 1. Choose a plan
+
+A small shop's MySQL database is 20 GB. They can lose at most 15 minutes of orders and be down at most 2 hours. Propose a backup plan.
+
+<details>
+<summary>Show the answer</summary>
+
+A nightly physical backup (XtraBackup) or a dump with `--single-transaction`, plus binary logs shipped off the server every few minutes (or continuously) to storage in another region, kept 14 days. A monthly restore drill to confirm the 2-hour target. A managed service with point-in-time restore meets this with a setting.
+
+</details>
+
+### 2. Bad timing
+
+Someone runs `DROP TABLE loans` at 10:00. Your last dump was at 02:00 and binary logs are kept. Describe the recovery without losing the other tables' changes since 02:00.
+
+<details>
+<summary>Show the answer</summary>
+
+Restore the 02:00 dump to a separate server, replay binlogs up to just before the `DROP` (find its position with `mysqlbinlog`), then copy the `loans` table from that server back into production. The other tables in production keep all their changes since 02:00.
+
+</details>
+
+### 3. Attack on backups
+
+Ransomware encrypts your database server and then deletes the backup bucket using credentials found on that server. What would have prevented the loss?
+
+<details>
+<summary>Show the answer</summary>
+
+Backups in a separate account or region, with write-only credentials on the server (it can add backups but not delete them), object lock or immutable retention, and at least one copy off-site. Then the attacker can't remove the copies you need.
+
+</details>
+
+## Build: a backup script plus a restore drill
+
+Write a script that dumps the library from PostgreSQL or MySQL (and MongoDB if you built that version), compresses and timestamps the file, uploads it to a second location and deletes copies older than your retention policy. Then write a drill script that restores the newest backup into a fresh database, runs row-count and spot checks, prints how long the restore took, and exits with an error if anything doesn't match. Run both on a schedule.

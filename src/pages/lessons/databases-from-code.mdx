@@ -1,0 +1,221 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Databases from code"
+track: p
+module: p1
+meta: "about 55 minutes · drivers and connection strings, prepared statements, connection pools, transactions from code, the same query from Python, JavaScript, Java and C# · a connection pool simulator in JavaScript · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Real programs reach a database through a driver: a library that opens connections, sends SQL with its values kept separate, and hands rows back as objects. Learn what a connection string holds, why prepared statements and placeholders matter, how a connection pool keeps an app fast, how to run a transaction from code, and what the same query looks like in Python, JavaScript, Java and C#."
+---
+import Fig from '../../components/Fig.astro';
+import Js from '../../components/Js.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="p1-driver" wide caption="Your code calls a driver, the driver borrows a connection from a pool, and the connection carries the query to the server. Opening a connection is slow, so the pool keeps a few open and lends them out. The server allows only so many connections in total." />
+
+Three ideas carry this lesson:
+
+1. **The driver speaks the database's protocol** so your code doesn't have to. Each database has its own drivers for each language.
+2. **SQL text and values travel separately.** Placeholders in the SQL, values passed alongside: this is faster for repeated queries and it's what stops SQL injection (**Practice 2**).
+3. **Connections are expensive; reuse them.** A pool opens a few once and shares them among requests.
+
+## Connection strings
+
+A connection string (or URL) says where the database is and how to log in:
+
+```text
+postgresql://app_user:secret@db.example.com:5432/library?sslmode=require
+mysql://app_user:secret@db.example.com:3306/library
+mongodb+srv://app_user:secret@cluster0.example.mongodb.net/library
+```
+
+The parts are the protocol, user, password, host, port, database name and options such as TLS. Keep the whole string out of your code: read it from an environment variable or a secrets manager, never commit it to Git.
+
+## Placeholders and prepared statements
+
+Write the SQL once with placeholders and pass the values separately. The placeholder style depends on the driver:
+
+| Driver | Placeholder |
+| --- | --- |
+| SQLite, MySQL (mysql2, JDBC), ODBC | `?` |
+| PostgreSQL (node-postgres, JDBC uses `?`) | `$1, $2` |
+| Python psycopg, PyMySQL | `%s` or `%(name)s` |
+| C# (Npgsql, SqlClient, MySqlConnector) | `@name` |
+
+A **prepared statement** goes further: the server parses and plans the SQL once, then runs it many times with different values. Most drivers prepare automatically when you reuse a statement.
+
+## The same query in four languages
+
+All four find a member's open loans, with the member id as a parameter.
+
+```python
+# Python with psycopg (PostgreSQL)
+import os, psycopg
+with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+    rows = conn.execute(
+        "SELECT b.title, l.loaned FROM loans l JOIN books b ON b.id = l.book_id "
+        "WHERE l.member_id = %s AND l.returned IS NULL", (member_id,)).fetchall()
+    for title, loaned in rows:
+        print(title, loaned)
+```
+
+```js
+// JavaScript with node-postgres
+import pg from "pg";
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 10 });
+const { rows } = await pool.query(
+  "SELECT b.title, l.loaned FROM loans l JOIN books b ON b.id = l.book_id " +
+  "WHERE l.member_id = $1 AND l.returned IS NULL", [memberId]);
+for (const r of rows) console.log(r.title, r.loaned);
+```
+
+```java
+// Java with JDBC (MySQL or PostgreSQL driver on the classpath)
+try (Connection c = dataSource.getConnection();
+     PreparedStatement ps = c.prepareStatement(
+       "SELECT b.title, l.loaned FROM loans l JOIN books b ON b.id = l.book_id " +
+       "WHERE l.member_id = ? AND l.returned IS NULL")) {
+  ps.setInt(1, memberId);
+  try (ResultSet rs = ps.executeQuery()) {
+    while (rs.next()) System.out.println(rs.getString("title") + " " + rs.getDate("loaned"));
+  }
+}
+```
+
+```csharp
+// C# with Npgsql (PostgreSQL)
+await using var dataSource = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("DATABASE_URL"));
+await using var cmd = dataSource.CreateCommand(
+    "SELECT b.title, l.loaned FROM loans l JOIN books b ON b.id = l.book_id " +
+    "WHERE l.member_id = @id AND l.returned IS NULL");
+cmd.Parameters.AddWithValue("id", memberId);
+await using var reader = await cmd.ExecuteReaderAsync();
+while (await reader.ReadAsync()) Console.WriteLine($"{reader.GetString(0)} {reader.GetDateTime(1)}");
+```
+
+The shape is always the same: get a connection, send SQL plus parameters, loop over rows, close (or return to the pool) even when an error happens. `with`, `try`-with-resources and `await using` do that closing for you.
+
+## Connection pools
+
+Opening a connection means a network handshake, TLS, authentication and, in PostgreSQL, a new server process: often several milliseconds. A **pool** keeps connections open and lends them out per request. Size it with care: the server has a limit (PostgreSQL defaults to 100 connections), and ten app servers with a pool of 20 each already need 200. A rough rule is **connections needed = requests per second × seconds per query**, plus some headroom. When many processes share one database, put a pooler such as PgBouncer or ProxySQL in front.
+
+## Transactions from code
+
+Turn several statements into one unit by beginning a transaction on one connection, and always commit or roll back:
+
+```python
+with psycopg.connect(url) as conn:
+    with conn.transaction():          # commits at the end, rolls back on an exception
+        conn.execute("INSERT INTO loans (book_id, member_id, loaned) VALUES (%s, %s, CURRENT_DATE)", (book, member))
+        conn.execute("UPDATE books SET copies = copies - 1 WHERE id = %s AND copies > 0", (book,))
+```
+
+Every statement in a transaction must use the **same connection**; taking a second one from the pool mid-transaction is a classic bug. MongoDB drivers do the same with a session (**MongoDB 9**).
+
+<Callout kind="tip" title="Rows as objects">
+Drivers can return rows as tuples, dictionaries or class instances. Choose names over positions (`row["title"]`, not `row[0]`) so adding a column doesn't break your code, and select the columns you need rather than `SELECT *`.
+</Callout>
+
+## Try it
+
+The lab simulates a pool with 3 connections serving 10 requests that each hold a connection for 40 ms. Change the pool size and the query time and watch the waiting time.
+
+<Js title="A connection pool" code={`function simulate(poolSize, requests, queryMs, gapMs) {
+  const freeAt = Array(poolSize).fill(0);      // when each connection is next free
+  let totalWait = 0, worst = 0;
+  for (let i = 0; i < requests; i++) {
+    const arrives = i * gapMs;
+    let c = 0;                                  // pick the connection that frees up first
+    for (let j = 1; j < poolSize; j++) if (freeAt[j] < freeAt[c]) c = j;
+    const starts = Math.max(arrives, freeAt[c]);
+    const wait = starts - arrives;
+    freeAt[c] = starts + queryMs;
+    totalWait += wait; worst = Math.max(worst, wait);
+    print("request " + String(i + 1).padStart(2), "arrives", String(arrives).padStart(3), "ms  conn", c + 1, " waits", wait, "ms");
+  }
+  print("pool", poolSize, ": average wait", (totalWait / requests).toFixed(1), "ms, worst", worst, "ms");
+  print("");
+}
+simulate(3, 10, 40, 10);   // 100 requests per second, 40 ms each: needs about 4 connections
+simulate(4, 10, 40, 10);`} />
+
+With 100 requests a second and 40 ms each, about 100 × 0.04 = 4 connections are busy on average, so 3 makes a queue that keeps growing and 4 just keeps up.
+
+## Challenges
+
+<JsCh ask="Write poolSize(rps, ms, headroom): the connections needed for rps requests per second, each holding a connection for ms milliseconds, times (1 + headroom), rounded up to a whole number. The check tries four cases." sol={`function poolSize(rps, ms, headroom) {
+  return Math.ceil(rps * (ms / 1000) * (1 + headroom));
+}`} check={`return [poolSize(100, 40, 0), poolSize(100, 40, 0.5), poolSize(250, 12, 0.2), poolSize(5, 300, 0)];`} start={`function poolSize(rps, ms, headroom) {
+  return rps * ms;
+}`} />
+
+<JsCh ask="Some drivers accept named placeholders like :member and :city, and send positional ones to PostgreSQL. Write toPositional(sql, params): replace each :name in the SQL with $1, $2 … in order of appearance and return [newSql, values], where values lists params[name] in the same order. Names are lowercase letters and underscores." sol={`function toPositional(sql, params) {
+  const values = [];
+  const out = sql.replace(/:([a-z_]+)/g, (m, name) => { values.push(params[name]); return "$" + values.length; });
+  return [out, values];
+}`} check={`return toPositional("SELECT * FROM members WHERE city = :city AND id > :min_id", { min_id: 2, city: "Dhaka" });`} start={`function toPositional(sql, params) {
+  return [sql, Object.values(params)];
+}`} />
+
+<JsCh ask="Write parseUrl(s) for strings like postgresql://user:pass@host:5432/dbname. Return an object with protocol, user, password, host, port (a number) and database. Use split, not a URL library." sol={`function parseUrl(s) {
+  const [protocol, rest] = s.split("://");
+  const at = rest.lastIndexOf("@");
+  const [user, password] = rest.slice(0, at).split(":");
+  const [hostPort, database] = rest.slice(at + 1).split("/");
+  const [host, port] = hostPort.split(":");
+  return { protocol, user, password, host, port: Number(port), database };
+}`} check={`return parseUrl("postgresql://app_user:s3cret@db.example.com:5432/library");`} start={`function parseUrl(s) {
+  return { protocol: s.split(":")[0] };
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What does a database driver do?", ["Stores the data", "Speaks the database's network protocol for your language and turns results into objects", "Designs the schema", "Backs up the database"], 1, "Each database has drivers per language: psycopg, node-postgres, JDBC, Npgsql and so on."],
+  ["Why pass values as parameters instead of building SQL strings?", ["It looks tidier", "Values stay data, which stops SQL injection, and the plan can be reused", "Strings are slower to type", "Drivers require it"], 1, "Practice 2 shows the attack this prevents."],
+  ["Why use a connection pool?", ["Opening a connection is slow, so reusing open ones keeps requests fast", "It encrypts queries", "It caches query results", "It shards the data"], 0, "Handshake, TLS and authentication cost milliseconds each time."],
+  ["Ten app servers each have a pool of 20. PostgreSQL allows 100 connections. What happens under load?", ["Nothing", "The servers try to open up to 200 connections and some fail", "PostgreSQL adds more", "Each pool shrinks automatically"], 1, "Smaller pools or a shared pooler like PgBouncer fix it."],
+  ["In a transaction from code, what must stay the same for every statement?", ["The SQL text", "The connection", "The placeholder style", "The table"], 1, "A transaction belongs to one connection (or one session in MongoDB)."],
+]} />
+
+## Exercises
+
+### 1. Where does the password go?
+
+A teammate writes `conn = connect("postgresql://admin:hunter2@prod-db/library")` in a file and pushes it. List two problems and the fix.
+
+<details>
+<summary>Show the answer</summary>
+
+The password is now in Git history (and anyone with the repository has production access), and the app uses an admin account. Fix: rotate the password, read the URL from an environment variable or secrets manager, and connect as a user with only the rights the app needs (**Design 3**, **Practice 2**).
+
+</details>
+
+### 2. The leak
+
+An endpoint takes a connection from the pool, runs a query, and returns early when the result is empty without releasing the connection. What do users see after a while?
+
+<details>
+<summary>Show the answer</summary>
+
+Each empty result leaks one connection. Once all are leaked, every request waits for a connection that never comes back and times out. Release in a `finally` block or use the language's resource statement (`with`, `try`-with-resources, `using`) so the connection always goes back.
+
+</details>
+
+### 3. Placeholders everywhere?
+
+Can you use a placeholder for a table name or for `ASC`/`DESC` in `ORDER BY`?
+
+<details>
+<summary>Show the answer</summary>
+
+No. Placeholders stand for values only. For identifiers or keywords, choose from a fixed list in code (for example map "title" to the column `title` and reject anything else), never paste user input into the SQL.
+
+</details>
+
+## Build: a small command-line app for MySQL and PostgreSQL
+
+Write a command-line app in the language you're learning with commands `members`, `loans <member id>`, `lend <book> <member>` and `return <loan id>`. Read the connection URL from an environment variable, use placeholders everywhere, a pool of 2 connections, and a transaction for `lend`. Make it work against both MySQL and PostgreSQL by switching only the driver and placeholder style.

@@ -1,0 +1,187 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Testing with databases"
+track: p
+module: p8
+meta: "about 55 minutes · unit versus integration tests, test data, fixtures and factories, throwaway databases in containers, rolling back after each test, testing migrations and constraints · rollback and savepoint playgrounds · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Code that talks to a database needs tests that talk to a database. Fakes and mocks miss exactly the bugs that matter: a wrong join, a constraint, a migration that fails on real data. Learn how to give every test run a real, throwaway database, keep each test's data separate with transactions, build test data with factories, and test your migrations and constraints too."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="p8-test" wide caption="A database test run. Start a throwaway database, run the same migrations as production, then wrap each test in a transaction that is rolled back at the end, so every test starts from the same clean data. Remove the database when the run finishes." />
+
+Three ideas carry this lesson:
+
+1. **Test against the same database engine you run in production.** SQLite or an in-memory fake behaves differently from PostgreSQL in types, locking and SQL features.
+2. **Every test starts from known data and leaves nothing behind.** A transaction per test, rolled back, is the fastest way.
+3. **Build test data with factories, not huge shared fixtures,** so each test says exactly which rows it depends on.
+
+## Unit and integration tests
+
+Keep pure logic (calculating a fine, validating a form) in functions you can unit-test without a database. Everything that runs SQL gets **integration tests** against a real database: repository methods, queries, transactions, constraints and migrations. A handful of end-to-end tests then check the app as a whole.
+
+## A throwaway database
+
+- **Containers:** Testcontainers (Java, .NET, Python, Node, Go) starts a real PostgreSQL, MySQL or MongoDB in Docker for the test run and removes it afterwards:
+
+```python
+# Python, pytest + testcontainers
+from testcontainers.postgres import PostgresContainer
+@pytest.fixture(scope="session")
+def db_url():
+    with PostgresContainer("postgres:17") as pg:
+        run_migrations(pg.get_connection_url())
+        yield pg.get_connection_url()
+```
+
+- **CI services:** GitHub Actions and other CI systems can start a database service next to the job.
+- **Templates:** PostgreSQL's `CREATE DATABASE test_42 TEMPLATE library_template` copies a prepared database in moments, so parallel test workers each get their own.
+- **MongoDB:** a container, or `mongodb-memory-server` for Node, which runs a real `mongod`.
+
+Build the schema with your real migrations (**Practice 4**), not a separate "test schema", so migrations are tested on every run.
+
+## One transaction per test
+
+```python
+@pytest.fixture
+def conn(db_url):
+    with psycopg.connect(db_url) as c:
+        c.execute("BEGIN")
+        yield c                 # the test runs here
+        c.execute("ROLLBACK")   # nothing it wrote survives
+```
+
+Most frameworks do this for you: Django's `TestCase`, Rails' transactional tests, Spring's `@Transactional` tests, EF Core with a transaction per test. Two catches: code under test that opens its own connection won't see the test's uncommitted data, and code that commits itself breaks the pattern. Nested transactions with `SAVEPOINT` help with the second; for the first, share the connection or fall back to truncating tables between tests.
+
+## Test data: fixtures and factories
+
+**Fixtures** are a fixed data set loaded before tests (like the sample library on this site). They're easy, but tests grow quietly dependent on "member 3 lives in Dhaka". **Factories** (factory_boy, Factory Bot, Fishery, Bogus) build rows with sensible defaults and let each test override what it cares about:
+
+```python
+member = MemberFactory(city="Sylhet")
+loan = LoanFactory(member=member, returned=None)
+```
+
+Use realistic sizes too: a query that's instant with 10 rows can be slow with 10 million. Keep a separate, occasional performance test on production-sized (anonymised) data.
+
+## What to test
+
+- each query returns the right rows, including edge cases (no rows, NULLs, ties, time zones)
+- constraints reject bad data: a duplicate email, a loan for a missing book
+- transactions roll back on failure and concurrent updates don't lose writes
+- migrations run from an empty database **and** from the previous production version with data in it
+- a restore from backup works (**Practice 5**)
+
+<Callout kind="warn" title="Never point tests at production">
+Tests insert, change and delete data. Make the test setup refuse to run unless the database name or host clearly says it's a test database, and never put production credentials where tests can read them.
+</Callout>
+
+## Try it
+
+The first playground is a test in miniature: inside a transaction it adds a member and a loan, checks the result, then rolls back. The final count shows the library unchanged.
+
+<Sql title="A test that leaves no trace" sql={`BEGIN;
+INSERT INTO members (id, name, city, joined) VALUES (99, 'Test Member', 'Rajshahi', '2026-12-22');
+INSERT INTO loans (book_id, member_id, loaned) VALUES (9, 99, '2026-12-22');
+-- the assertion: the new member has exactly one open loan
+SELECT CASE WHEN COUNT(*) = 1 THEN 'pass' ELSE 'fail' END AS test
+FROM loans WHERE member_id = 99 AND returned IS NULL;
+ROLLBACK;
+SELECT COUNT(*) AS members, (SELECT COUNT(*) FROM loans) AS loans FROM members;`} />
+
+Constraints deserve tests too. A cheap test checks that the constraints you rely on are really declared; here, the foreign keys on loans.
+
+<Sql title="Testing that a constraint exists" sql={`SELECT "from" AS column_name, "table" AS refers_to, "to" AS refers_column
+FROM pragma_foreign_key_list('loans');`} />
+
+A stronger test tries to break the rule and expects an error. Add `INSERT INTO loans (book_id, member_id, loaned) VALUES (999, 1, '2026-12-22');` to the playground and run it: the error is the test passing, because the foreign key did its job. In a test framework you'd assert that this insert raises an integrity error.
+
+## Challenges
+
+<SqlCh ask="Write a test step that uses a savepoint: inside a transaction, create SAVEPOINT t1, insert member 7 (name 'Fixture', city 'Dhaka', joined '2026-12-22') and a loan of book 2 for member 7 on '2026-12-22', then ROLLBACK TO t1 and COMMIT. The check counts members and loans afterwards; nothing the test inserted should remain." sol={`BEGIN;
+SAVEPOINT t1;
+INSERT INTO members (id, name, city, joined) VALUES (7, 'Fixture', 'Dhaka', '2026-12-22');
+INSERT INTO loans (book_id, member_id, loaned) VALUES (2, 7, '2026-12-22');
+ROLLBACK TO t1;
+COMMIT;`} check={`SELECT (SELECT COUNT(*) FROM members) AS members, (SELECT COUNT(*) FROM loans) AS loans;`} start={`BEGIN;
+INSERT INTO members (id, name, city, joined) VALUES (7, 'Fixture', 'Dhaka', '2026-12-22');
+INSERT INTO loans (book_id, member_id, loaned) VALUES (2, 7, '2026-12-22');
+COMMIT;`} />
+
+<SqlCh ask="Data tests run queries that should return no rows when all is well. Write one for the rule 'a member may have at most one book out at a time': return member_id and open (the count of loans with returned IS NULL) for members who break it, ordered by member_id. On today's library data it finds the members to talk to." sol={`SELECT member_id, COUNT(*) AS open
+FROM loans
+WHERE returned IS NULL
+GROUP BY member_id
+HAVING COUNT(*) > 1
+ORDER BY member_id;`} ordered start={`SELECT member_id, COUNT(*) AS open
+FROM loans
+GROUP BY member_id
+HAVING COUNT(*) > 1
+ORDER BY member_id;`} />
+
+<JsCh ask="Write memberFactory(): it returns a build(overrides) function. Each call makes a member object with defaults id (1, 2, 3 … counting per factory), name 'Member ' + id, city 'Dhaka' and joined '2026-01-01', then applies overrides on top. Two factories count independently." sol={`function memberFactory() {
+  let next = 1;
+  return function build(overrides = {}) {
+    const id = next++;
+    return { id, name: "Member " + id, city: "Dhaka", joined: "2026-01-01", ...overrides };
+  };
+}`} check={`const a = memberFactory(), b = memberFactory();
+return [a(), a({ city: "Sylhet" }), b({ name: "Ayesha" }), a({ id: 50 })];`} start={`function memberFactory() {
+  return function build(overrides) { return overrides; };
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Why test against the same engine as production instead of SQLite or a mock?", ["It's cheaper", "Types, locking and SQL features differ, so bugs slip through", "SQLite can't run tests", "Mocks are always wrong"], 1, "Containers make the real engine easy to start."],
+  ["How does a transaction per test keep tests independent?", ["It speeds up queries", "Everything the test writes is rolled back, so the next test sees the same data", "It locks other tests out", "It deletes the database"], 1, "Fast and simple, with a few catches."],
+  ["What's the advantage of factories over one big shared fixture?", ["Fewer rows", "Each test states the data it relies on, and changes to shared data don't break unrelated tests", "They run in production", "They avoid SQL"], 1, "Defaults plus overrides."],
+  ["How should migrations be tested?", ["Not at all", "By running them on every test run, from empty and from the previous version with data", "Only in production", "By reading them"], 1, "Build the test schema with the real migrations."],
+  ["What's a good safeguard against tests touching production?", ["Hope", "Setup that refuses to run unless the database is clearly a test one, and no production credentials in test config", "Running tests at night", "Using fewer tests"], 1, "One wrong connection string can wipe real data."],
+]} />
+
+## Exercises
+
+### 1. Flaky tests
+
+Tests pass alone but fail when run together, in a random order. What's the likely cause and the fix?
+
+<details>
+<summary>Show the answer</summary>
+
+Tests share state: one leaves rows behind (or depends on rows another creates). Roll back after each test, build each test's data with factories, and avoid hard-coded ids that collide.
+
+</details>
+
+### 2. The invisible row
+
+A test inserts a member inside its transaction, then calls an API handler that opens its own pooled connection and looks the member up. It finds nothing. Why?
+
+<details>
+<summary>Show the answer</summary>
+
+The handler's connection can't see the test's uncommitted insert (isolation, **Foundations 7**). Inject the test's connection or session into the code under test, or let the test commit and clean up by truncating tables afterwards.
+
+</details>
+
+### 3. Test the migration
+
+Migration 12 splits `members.name` into `first_name` and `last_name`. What tests would you write?
+
+<details>
+<summary>Show the answer</summary>
+
+Run all migrations on an empty database (schema builds); run up to 11, insert members with tricky names (one word, three words, accents, NULL), run 12, and assert the split; check that the app's queries work after it; and time it on a production-sized copy.
+
+</details>
+
+## Build: a test suite that runs against a real database
+
+For your command-line app from **Practice 1**, add tests in its language that start PostgreSQL (and MongoDB, if you built that version) with Testcontainers, apply your migrations, and use a transaction per test. Write factories for members, books and loans, test each command including errors (lending a book with no copies left, returning twice), add a test that every migration runs on a copy of last week's schema, and run the suite in CI on every push.

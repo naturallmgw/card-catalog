@@ -1,0 +1,182 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Capstone: the library system"
+track: p
+module: p9
+meta: "a project over several days · capstone for the whole catalog · requirements, a relational design with copies, holds and fines, the key queries, the same system as MongoDB documents, and a written comparison · SQL and MongoDB playgrounds · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Everything in this catalog comes together here. You'll design and build a real library system twice: once in MySQL or PostgreSQL, once in MongoDB. It has loans, copies, a waiting list for popular books, late fines and search. Then you'll compare the two builds with evidence. This page gives you the requirements, a reference design for each database, the key queries to try right here, and a plan for the write-up."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Mongo from '../../components/Mongo.astro';
+import MongoCh from '../../components/MongoCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const HOLDS = `CREATE TABLE holds (
+  id INTEGER PRIMARY KEY,
+  book_id INTEGER NOT NULL REFERENCES books(id),
+  member_id INTEGER NOT NULL REFERENCES members(id),
+  placed TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'ready', 'done', 'cancelled')),
+  UNIQUE (book_id, member_id, status)
+);
+INSERT INTO holds VALUES
+ (1, 7, 2, '2026-11-04', 'waiting'), (2, 7, 4, '2026-11-06', 'waiting'), (3, 7, 6, '2026-11-20', 'waiting'),
+ (4, 12, 1, '2026-10-15', 'waiting'), (5, 11, 3, '2026-11-28', 'cancelled'), (6, 11, 1, '2026-12-01', 'waiting'),
+ (7, 3, 5, '2026-09-20', 'done');`;
+
+## The picture
+
+<Fig name="p9-library" wide caption="The same library twice. On the left, six tables linked by foreign keys: members, books, copies, loans, holds and fines. On the right, three collections: members with their holds and fines embedded, books with their copies, and loans that keep a copy of the member's name and the book's title for fast reads." />
+
+Three ideas carry this capstone:
+
+1. **Start from the questions the system must answer,** then design the schema so those questions are simple and fast.
+2. **Keep the rules in the database where you can:** constraints, transactions and unique indexes catch bugs that application code misses.
+3. **Compare with evidence.** Measure query counts, code size and timings in both builds, and write down where each design was easier and where it fought you.
+
+## The requirements
+
+Members borrow physical **copies** of books for 14 days. When all copies of a book are out, members can place a **hold**; holds form a queue, first come first served, and when a copy comes back the next member in the queue gets it set aside. A book returned late costs **5 taka per day** after the 14 days, recorded as a **fine**; members with unpaid fines over 100 taka can't borrow. Librarians **search** by title, author and subject, and see reports: open loans, overdue loans, the busiest books and fines owed.
+
+The operations that must be correct even with many librarians at once: lending (a copy can't be lent twice), returning (which may move a hold to ready and create a fine), and placing holds (one waiting hold per member per book).
+
+## A relational design
+
+```sql
+CREATE TABLE copies (
+  id INTEGER PRIMARY KEY,
+  book_id INTEGER NOT NULL REFERENCES books(id),
+  barcode TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'shelf' CHECK (status IN ('shelf', 'loaned', 'held', 'lost'))
+);
+-- loans now point at a copy: loans(id, copy_id, member_id, loaned, due, returned)
+CREATE UNIQUE INDEX one_open_loan_per_copy ON loans (copy_id) WHERE returned IS NULL;
+CREATE TABLE holds  (id, book_id, member_id, placed, status, UNIQUE (book_id, member_id, status));
+CREATE TABLE fines  (id, loan_id UNIQUE REFERENCES loans(id), amount, paid);
+```
+
+The partial unique index is the key trick: the database itself refuses a second open loan for the same copy, whatever the application does (**Design 6**, **SQL 15**). Lending runs in one transaction: check the member's unpaid fines, find a copy on the shelf with `FOR UPDATE SKIP LOCKED` (PostgreSQL) so two librarians don't grab the same one, insert the loan and set the copy's status. Search uses PostgreSQL full-text search or MySQL `FULLTEXT` (**Design 5**).
+
+## A document design
+
+```js
+// members: holds and fines are small and always read with the member
+{ _id: 1, name: "Ayesha Rahman", city: "Dhaka", finesOwed: 0,
+  holds: [ { book: 12, placed: ISODate("2026-10-15"), status: "waiting" } ] }
+// books: copies embedded (a handful per book), author embedded (rarely changes)
+{ _id: 7, title: "A Wizard of Earthsea", author: { name: "Ursula K. Le Guin" },
+  copies: [ { barcode: "L-0007-1", status: "loaned" }, { barcode: "L-0007-2", status: "loaned" } ] }
+// loans: their own collection (they grow without limit), with copied fields for reports
+{ _id: 9, book: { id: 7, title: "A Wizard of Earthsea" }, copy: "L-0007-2",
+  member: { id: 5, name: "Maya Chowdhury" }, loaned: ISODate("2026-11-03"), returned: null }
+```
+
+Lending updates a book's copy with a filtered positional update (`copies.$[c].status`), so that the document-level atomicity makes "only lend a copy that is on the shelf" safe without a transaction. Inserting the loan and updating the member's record together needs a multi-document transaction (**MongoDB 9**). Holds embedded in members make "my holds" one read, but "the queue for book 7" needs an index on `holds.book` and a sort, which is a reason some designs give holds their own collection. Search uses Atlas Search or a text index (**MongoDB 8**).
+
+<Callout kind="tip" title="Plan the work">
+Build in this order in each database: schema and sample data, lend and return with tests (**Practice 8**), holds, fines, search, reports. Keep a log of time spent and problems hit; it becomes the evidence for your write-up.
+</Callout>
+
+## Try it
+
+The playground adds a holds table to the sample library. This query shows each waiting hold's place in its book's queue.
+
+<Sql title="The hold queues" setup={HOLDS} sql={`SELECT b.title, m.name, h.placed,
+       ROW_NUMBER() OVER (PARTITION BY h.book_id ORDER BY h.placed) AS place
+FROM holds h
+JOIN books b ON b.id = h.book_id
+JOIN members m ON m.id = h.member_id
+WHERE h.status = 'waiting'
+ORDER BY b.title, place;`} />
+
+The same library in MongoDB keeps a copy of the member's name and the loan's length in days in each loan, so the overdue report is a single collection read.
+
+<Mongo title="Late returns from the loans collection" code={`db.loans.find(
+  { days: { $gt: 14 } },
+  { _id: 1, "member.name": 1, "book.title": 1, days: 1 }
+).sort({ days: -1 })`} />
+
+## Challenges
+
+<SqlCh ask="Late fines: for every returned loan kept more than 14 days, return id, member (the member's name), days_late (days between loaned and returned, minus 14) and fine (5 per late day). Use julianday to count days. Order by fine descending, then id." sol={`SELECT l.id, m.name AS member,
+       CAST(julianday(l.returned) - julianday(l.loaned) AS INTEGER) - 14 AS days_late,
+       (CAST(julianday(l.returned) - julianday(l.loaned) AS INTEGER) - 14) * 5 AS fine
+FROM loans l JOIN members m ON m.id = l.member_id
+WHERE l.returned IS NOT NULL
+  AND julianday(l.returned) - julianday(l.loaned) > 14
+ORDER BY fine DESC, l.id;`} ordered start={`SELECT l.id, m.name AS member, 0 AS days_late, 0 AS fine
+FROM loans l JOIN members m ON m.id = l.member_id
+WHERE l.returned IS NOT NULL
+ORDER BY l.id;`} />
+
+<SqlCh setup={HOLDS} ask="When a copy of book 7 comes back, who gets it? Write the query the return operation would run: the member_id and name of the earliest waiting hold for book 7 (one row)." sol={`SELECT h.member_id, m.name
+FROM holds h JOIN members m ON m.id = h.member_id
+WHERE h.book_id = 7 AND h.status = 'waiting'
+ORDER BY h.placed
+LIMIT 1;`} start={`SELECT h.member_id, m.name
+FROM holds h JOIN members m ON m.id = h.member_id
+WHERE h.book_id = 7
+ORDER BY h.placed DESC
+LIMIT 1;`} />
+
+<MongoCh ask="The same fines report in MongoDB. Each loan has a days field (null while out). Return { _id, member, fine } for loans with days greater than 14, where member is member.name and fine is (days − 14) × 5, sorted by fine descending, then _id." sol={`db.loans.aggregate([
+  { $match: { days: { $gt: 14 } } },
+  { $project: { member: "$member.name", fine: { $multiply: [ { $subtract: ["$days", 14] }, 5 ] } } },
+  { $sort: { fine: -1, _id: 1 } }
+])`} ordered start={`db.loans.aggregate([
+  { $match: { days: { $gt: 14 } } },
+  { $project: { member: "$member.name", fine: "$days" } },
+  { $sort: { _id: 1 } }
+])`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["How does the relational design stop one copy being lent twice, even with a bug in the app?", ["A comment in the code", "A partial unique index on loans (copy_id) where returned is NULL", "A trigger that sends an email", "Sorting loans by date"], 1, "The database rejects the second open loan."],
+  ["Why do lends use SELECT … FOR UPDATE SKIP LOCKED in PostgreSQL?", ["To sort copies", "So two librarians lending the same book at once lock different shelf copies instead of the same one", "To speed up search", "To avoid indexes"], 1, "Each transaction skips rows another has locked."],
+  ["Why do loans get their own MongoDB collection instead of being embedded in members?", ["Loans are secret", "They grow without limit and are queried across members for reports", "MongoDB can't embed arrays", "For full-text search"], 1, "Unbounded arrays inside one document are a classic anti-pattern."],
+  ["In the document design, what makes 'lend only a copy that is on the shelf' safe without a transaction?", ["Nothing", "A single update on the book document is atomic, with a filter on the copy's status", "An index on title", "The oplog"], 1, "Single-document updates are atomic in MongoDB."],
+  ["What makes the comparison write-up convincing?", ["Opinions", "Measurements and examples from both builds: query counts, timings, code size and problems hit", "Choosing the newer database", "Its length"], 1, "Evidence over preference."],
+]} />
+
+## Exercises
+
+### 1. Return a book
+
+Write out, step by step, the transaction for returning a copy in the relational design, including holds and fines.
+
+<details>
+<summary>Show the answer</summary>
+
+Begin. Set `returned` on the loan (only if it is still NULL, and check one row changed). If it was more than 14 days, insert a fine for the late days × 5. Find the earliest waiting hold for the copy's book (`FOR UPDATE SKIP LOCKED`); if there is one, mark it ready and set the copy to 'held', otherwise set the copy to 'shelf'. Commit. Tell the member with the hold, after the commit, through a queue or the outbox pattern.
+
+</details>
+
+### 2. The popular book
+
+At launch a new book has 3 copies and 400 holds. Which queries get heavy, and what indexes do you add in each design?
+
+<details>
+<summary>Show the answer</summary>
+
+"Next waiting hold for book X" and "my place in the queue". Relational: an index on `holds (book_id, status, placed)` (equality, equality, sort). MongoDB with holds embedded in members: an index on `holds.book`, `holds.status` and `holds.placed`, though counting a member's place means scanning the queue; a separate holds collection with a compound index is simpler here.
+
+</details>
+
+### 3. Design the comparison
+
+List five things to measure or record in both builds for the write-up.
+
+<details>
+<summary>Show the answer</summary>
+
+For example: lines of code and number of queries per operation (lend, return, report); p95 time for lend and return under concurrent load; how each enforces "one open loan per copy" and how you tested it; effort to add a new feature such as fines; and storage size for the same data. Add a short paragraph on which design you'd choose for this library and why.
+
+</details>
+
+## Build: a complete library app, built twice, with a write-up of the trade-offs
+
+Build the library system in MySQL or PostgreSQL and again in MongoDB, with the same command-line or web interface on top. Use migrations (**Practice 4**), parameterised queries (**Practice 2**), tests against real databases (**Practice 8**), a backup and restore drill (**Practice 5**), and a health check (**Practice 6**). Load 100,000 members and a million loans, run the same workload on both, and write a two-page comparison: schema, correctness under concurrency, performance, code, and which you'd pick for this library and why.

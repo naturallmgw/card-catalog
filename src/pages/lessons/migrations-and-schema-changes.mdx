@@ -1,0 +1,187 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Migrations and schema changes"
+track: p
+module: p4
+meta: "about 60 minutes · versioned migrations, Flyway, Liquibase and ORM migration tools, which schema changes lock a busy table, changing a live table without downtime, expand and contract · migration playgrounds · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Your schema will change for as long as the app lives: new columns, renamed fields, split tables. Migrations make each change a small, versioned script that runs the same way on every laptop, test server and production. Learn how migration tools track what has run, which changes are dangerous on a busy table, and the expand-and-contract method for changing a live schema without breaking the running app."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const MIG = `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied TEXT NOT NULL);
+INSERT INTO schema_migrations VALUES (1, 'create_library', '2026-01-10'), (2, 'add_book_copies', '2026-03-02'), (3, 'add_member_email', '2026-06-18');
+ALTER TABLE members ADD COLUMN email TEXT;
+UPDATE members SET email = lower(substr(name, 1, instr(name, ' ') - 1)) || '@example.com';`;
+
+export const MIG2 = `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied TEXT NOT NULL);
+INSERT INTO schema_migrations VALUES (1, 'create_library', '2026-01-10'), (2, 'add_book_copies', '2026-03-02'), (3, 'add_member_email', '2026-06-18');
+ALTER TABLE members ADD COLUMN email TEXT;
+UPDATE members SET email = lower(substr(name, 1, instr(name, ' ') - 1)) || '@example.com';
+ALTER TABLE members ADD COLUMN email_address TEXT;
+UPDATE members SET email_address = email WHERE id <= 2;`;
+
+## The picture
+
+<Fig name="p4-expand" wide caption="Renaming a column without downtime takes six small deploys. Add the new column, write to both, copy the old data across, switch reads, stop writing the old column, and finally drop it. At every step, the running app works with the schema in front of it." />
+
+Three ideas carry this lesson:
+
+1. **Every schema change is a versioned script in Git.** The database records which versions have run, so every environment ends up the same.
+2. **Some changes lock or rewrite a table.** On a big, busy table that means downtime; know which ones and how to avoid them.
+3. **Expand, then contract.** Make the schema accept both the old and new app first, switch the app, and only then remove the old parts.
+
+## Versioned migrations
+
+A migration is a file named with a version and a description:
+
+```text
+migrations/
+  V1__create_library.sql
+  V2__add_book_copies.sql
+  V3__add_member_email.sql
+  V4__add_fines.sql        <- new, not yet applied
+```
+
+The tool keeps a table in the database (`flyway_schema_history`, `DATABASECHANGELOG`, `__EFMigrationsHistory`, `_prisma_migrations`, `alembic_version`) listing what has run, often with a checksum of each file. On deploy it runs the missing ones in order, each in a transaction where the database allows it. Rules that keep this working: never edit a migration that has run anywhere (write a new one), keep each migration small, and run them automatically in CI and deploys.
+
+| Tool | Style |
+| --- | --- |
+| Flyway | plain SQL files, Java or command line |
+| Liquibase | changelogs in XML, YAML or SQL |
+| Alembic (SQLAlchemy), Django | Python files, can be generated from models |
+| EF Core, Prisma Migrate, Rails | generated from your model classes, SQL you can edit |
+| MongoDB | schema-less, but data migrations still exist (migrate-mongo, Mongock) |
+
+Review generated migrations before running them: a rename can come out as "drop column, add column", which loses data.
+
+## Changes that hurt on a busy table
+
+| Change | Risk |
+| --- | --- |
+| `ADD COLUMN` with no default | Instant in PostgreSQL and MySQL 8 |
+| `ADD COLUMN ... DEFAULT x` | Instant in PostgreSQL 11+ and MySQL 8 (instant algorithm); rewrote the table in older versions |
+| `ADD COLUMN ... NOT NULL` without a default | Fails if rows exist |
+| `CREATE INDEX` | Blocks writes; use `CREATE INDEX CONCURRENTLY` (PostgreSQL) or online DDL (MySQL) |
+| Change a column's type | Often rewrites the whole table |
+| `ADD FOREIGN KEY` / `CHECK` | Scans the table under a lock; in PostgreSQL add it `NOT VALID`, then `VALIDATE` |
+| Rename or drop a column | Fast, but breaks any running code that still uses the old name |
+
+Even a fast change needs a strong lock for a moment, and it waits behind long-running queries while everything else queues behind it. Set a short `lock_timeout` and retry. For big MySQL tables, tools such as gh-ost and pt-online-schema-change copy the table in the background and swap it in.
+
+## Expand and contract
+
+To rename `email` to `email_address` with zero downtime:
+
+1. **Expand:** `ALTER TABLE members ADD COLUMN email_address TEXT;`
+2. **Write both:** deploy app code that writes both columns (or add a trigger that copies).
+3. **Backfill:** copy old rows in small batches: `UPDATE members SET email_address = email WHERE email_address IS NULL AND id BETWEEN ...`.
+4. **Read new:** deploy code that reads `email_address`.
+5. **Stop old:** deploy code that no longer writes `email`.
+6. **Contract:** `ALTER TABLE members DROP COLUMN email;`
+
+During a rolling deploy, old and new versions of the app run at the same time, which is why each step must work for both. The same pattern splits tables, changes types and moves data between databases.
+
+<Callout kind="tip" title="Rolling back">
+"Down" migrations look reassuring but are rarely safe once data has changed. Prefer roll-forward: ship a new migration that fixes the problem. Back up before risky changes (Practice 5), and test migrations against a copy of production-sized data (Practice 8).
+</Callout>
+
+## Try it
+
+The library database here already has three migrations applied and an `email` column. The first playground shows the history table. The second runs the expand steps for the rename: add the column, add a trigger so writes from the old app reach both columns, and backfill.
+
+<Sql title="What has run?" setup={MIG} sql={`SELECT * FROM schema_migrations ORDER BY version;
+SELECT id, name, email FROM members;`} />
+
+<Sql title="Expand: rename email to email_address" setup={MIG} sql={`ALTER TABLE members ADD COLUMN email_address TEXT;
+
+-- old app still writes email; copy it across on every update
+CREATE TRIGGER members_email_sync AFTER UPDATE OF email ON members
+BEGIN
+  UPDATE members SET email_address = NEW.email WHERE id = NEW.id;
+END;
+
+-- backfill (in production: in batches of a few thousand rows)
+UPDATE members SET email_address = email WHERE email_address IS NULL;
+
+-- the old app changes an email: the new column follows
+UPDATE members SET email = 'ayesha.r@example.com' WHERE id = 1;
+
+INSERT INTO schema_migrations VALUES (4, 'expand_member_email_address', date('now'));
+SELECT id, email, email_address FROM members;`} />
+
+## Challenges
+
+<SqlCh setup={MIG} ask="Write migration 5: inside a transaction, add a nullable TEXT column phone to members and record version 5 named add_member_phone in schema_migrations with today's date (date('now')). The check shows whether the column exists and the list of versions." sol={`BEGIN;
+ALTER TABLE members ADD COLUMN phone TEXT;
+INSERT INTO schema_migrations VALUES (5, 'add_member_phone', date('now'));
+COMMIT;`} check={`SELECT (SELECT COUNT(*) FROM pragma_table_info('members') WHERE name = 'phone') AS has_phone,
+       (SELECT group_concat(version, ',') FROM schema_migrations) AS versions;`} start={`BEGIN;
+ALTER TABLE members ADD COLUMN phone TEXT;
+COMMIT;`} />
+
+<SqlCh setup={MIG2} ask="The expand step has run and new writes already fill email_address, but only members 1 and 2 have it so far. Write the backfill: copy email into email_address only where email_address is still NULL, so you never overwrite a value the new app wrote. The check lists id, email_address." sol={`UPDATE members SET email_address = email WHERE email_address IS NULL;`} check={`SELECT id, email_address FROM members ORDER BY id;`} start={`UPDATE members SET email_address = email WHERE id > 3;`} />
+
+<JsCh ask="Write plan(applied, files) for a migration runner. applied is an array of version numbers already in the history table; files are names like V4__add_fines.sql. Return an object: pending (the file names not yet applied, sorted by version number, not by text) and outOfOrder (true when any pending version is lower than the highest applied one, which many tools refuse to run)." sol={`function plan(applied, files) {
+  const ver = f => Number(f.slice(1, f.indexOf("__")));
+  const done = new Set(applied);
+  const pending = files.filter(f => !done.has(ver(f))).sort((a, b) => ver(a) - ver(b));
+  const top = Math.max(0, ...applied);
+  return { pending, outOfOrder: pending.some(f => ver(f) < top) };
+}`} check={`const files = ["V10__add_holds.sql", "V2__add_book_copies.sql", "V1__create_library.sql", "V9__add_fines.sql", "V3__add_member_email.sql"];
+return [plan([1, 2, 3], files), plan([1, 2, 3, 10], files)];`} start={`function plan(applied, files) {
+  return { pending: files.slice().sort(), outOfOrder: false };
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["How does a migration tool know which migrations to run?", ["It runs all of them every time", "It records applied versions in a table in the database and runs the missing ones in order", "It reads the Git log", "It compares table sizes"], 1, "flyway_schema_history, __EFMigrationsHistory, alembic_version and friends."],
+  ["A migration has already run in production and has a mistake. What do you do?", ["Edit the file", "Write a new migration that fixes it", "Delete the history row", "Drop the database"], 1, "Edited files no longer match what ran (and checksums catch it)."],
+  ["Why is CREATE INDEX on a large PostgreSQL table risky during the day?", ["It deletes rows", "It blocks writes until it finishes; CREATE INDEX CONCURRENTLY avoids that", "It can't be undone", "It changes column types"], 1, "MySQL's online DDL plays the same role."],
+  ["What is the first step of expand and contract?", ["Drop the old column", "Add the new structure without removing the old", "Stop the app", "Rename the column"], 1, "Then write both, backfill, switch reads, stop old writes, and drop."],
+  ["Why must each step work with both old and new app versions?", ["For style", "During a rolling deploy both versions run against the database at the same time", "Databases require it", "To save disk"], 1, "Deploys aren't instant."],
+]} />
+
+## Exercises
+
+### 1. Generated rename
+
+You rename a property `email` to `emailAddress` in your model and the tool generates `DROP COLUMN email; ADD COLUMN email_address TEXT;`. What happens if it runs, and what should you do?
+
+<details>
+<summary>Show the answer</summary>
+
+All emails are lost. Edit the migration into a rename (or, for zero downtime, expand and contract over several deploys), and always review generated migrations before they run.
+
+</details>
+
+### 2. NOT NULL on 50 million rows
+
+You need `members.phone` to be NOT NULL in PostgreSQL. Plan the steps without a long lock.
+
+<details>
+<summary>Show the answer</summary>
+
+Add the column as nullable; make the app write it; backfill in batches; add `CHECK (phone IS NOT NULL) NOT VALID` (instant), then `VALIDATE CONSTRAINT` (scans without blocking writes); then `SET NOT NULL`, which PostgreSQL 12+ can do without a full scan because the validated check proves it; finally drop the check.
+
+</details>
+
+### 3. Splitting a table
+
+Members' addresses move from columns on `members` into an `addresses` table so a member can have several. List the expand-and-contract steps.
+
+<details>
+<summary>Show the answer</summary>
+
+Create `addresses`; write to both places; backfill one address per member from the old columns; switch reads to `addresses`; stop writing the old columns; drop them. Each step is its own deploy, with checks that counts match before contracting.
+
+</details>
+
+## Build: rename a column on a busy table without breaking the app
+
+Run the library in PostgreSQL with a small script that reads and writes members in a loop (your "busy app"). Rename `members.email` to `email_address` with expand and contract, deploying a new version of the script at each step, using a migration tool of your choice. Show that the script never errors, and record how long each migration held a lock (check `pg_locks` while it runs).

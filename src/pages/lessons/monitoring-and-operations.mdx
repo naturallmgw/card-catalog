@@ -1,0 +1,181 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Monitoring and operations"
+track: p
+module: p6
+meta: "about 55 minutes · slow query logs and pg_stat_statements, the metrics that matter, connection limits, vacuum and other maintenance, alerts that wake you for the right reasons · query-statistics playgrounds · 3 challenges · 5-question quiz · 3 exercises"
+lede: "A database in production needs someone watching it: which queries take the time, whether connections are running out, whether the cache is working, whether replicas are keeping up and disks are filling. Learn where each database reports these numbers, which few to graph and alert on, and the routine maintenance that keeps a database healthy."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const STATS = `CREATE TABLE statements (id INTEGER PRIMARY KEY, query TEXT, calls INTEGER, mean_ms REAL, rows INTEGER);
+INSERT INTO statements VALUES
+ (1, 'SELECT * FROM books WHERE id = $1', 480000, 0.08, 480000),
+ (2, 'SELECT * FROM loans WHERE member_id = $1 AND returned IS NULL', 120000, 2.4, 60000),
+ (3, 'SELECT b.title, COUNT(*) FROM loans l JOIN books b ... GROUP BY b.id', 1400, 310.0, 23800),
+ (4, 'UPDATE loans SET returned = $1 WHERE id = $2', 30000, 1.1, 30000),
+ (5, 'SELECT * FROM members WHERE lower(email) = $1', 52000, 18.5, 52000),
+ (6, 'INSERT INTO loans (book_id, member_id, loaned) VALUES ($1, $2, $3)', 31000, 0.9, 31000),
+ (7, 'SELECT * FROM books WHERE title LIKE $1', 9000, 42.0, 81000);
+CREATE TABLE samples (minute INTEGER PRIMARY KEY, conns INTEGER, max_conns INTEGER, cache_hits INTEGER, disk_reads INTEGER, lag_s REAL);
+INSERT INTO samples VALUES
+ (1, 41, 100, 98200, 310, 0.2), (2, 44, 100, 99100, 280, 0.3), (3, 52, 100, 97400, 650, 0.2), (4, 63, 100, 96100, 1900, 0.4),
+ (5, 78, 100, 93000, 4100, 1.8), (6, 86, 100, 90200, 6300, 4.5), (7, 91, 100, 88900, 7200, 6.1), (8, 95, 100, 87800, 7900, 9.0),
+ (9, 83, 100, 94500, 2600, 3.2), (10, 61, 100, 97900, 700, 0.6), (11, 47, 100, 98800, 340, 0.3), (12, 43, 100, 99000, 300, 0.2);`;
+
+## The picture
+
+<Fig name="p6-metrics" wide caption="A health dashboard for one database. Throughput and latency say how users experience it; connections, cache hit ratio, replication lag and disk say what will go wrong next. Here connections are close to the limit." />
+
+Three ideas carry this lesson:
+
+1. **Find queries by total time, not by the slowest single run.** A 2 ms query called a million times costs more than one 3-second report.
+2. **Watch a few signals that predict trouble:** latency, errors, connections, cache hit ratio, replication lag, disk and transaction ID age.
+3. **Alert on what needs a person now; graph everything else.** An alert that fires daily for nothing teaches everyone to ignore alerts.
+
+## Where the numbers come from
+
+**Query statistics.** PostgreSQL's `pg_stat_statements` extension keeps calls, total and mean time and rows for every normalised query. MySQL's `performance_schema.events_statements_summary_by_digest` and the `sys` schema views do the same. MongoDB has the profiler (`db.setProfilingLevel(1, { slowms: 100 })`) and `$queryStats` in recent versions.
+
+```sql
+-- PostgreSQL: where does the time go?
+SELECT query, calls, round(total_exec_time) AS total_ms, round(mean_exec_time, 2) AS mean_ms
+FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 10;
+```
+
+**Slow query logs** record individual slow runs: `log_min_duration_statement = 500` in PostgreSQL, `slow_query_log` with `long_query_time` in MySQL. Pair them with `EXPLAIN ANALYZE` (**Design 8**).
+
+**Live activity:** `pg_stat_activity`, `SHOW PROCESSLIST` and `db.currentOp()` show what's running now, what's waiting on locks and what's idle in a transaction.
+
+## The metrics that matter
+
+| Signal | Why | Warning sign |
+| --- | --- | --- |
+| Query latency (p95, p99) and errors | What users feel | Rising over days, or sudden jumps |
+| Active and total connections | Hitting the limit refuses new clients | Above about 80% of the maximum |
+| Cache (buffer) hit ratio | Below it, reads go to disk | Dropping well below 99% on an OLTP database |
+| Replication lag | Stale reads, slower failover | Seconds and growing |
+| Disk space and IOPS | A full disk stops writes | Below 20% free; I/O wait rising |
+| Long transactions, lock waits | Block others, stop cleanup | Transactions open for minutes |
+| Transaction ID age (PostgreSQL) | Wraparound protection forces a shutdown | Approaching hundreds of millions |
+
+Prometheus exporters (postgres_exporter, mysqld_exporter, the MongoDB exporter) feed these into Grafana; managed services show them in their consoles (**Practice 7**).
+
+## Maintenance
+
+- **PostgreSQL vacuum:** MVCC leaves dead row versions (**Internals 11**). Autovacuum removes them and prevents transaction ID wraparound; tune it for big tables rather than turning it off, and watch for tables it can't keep up with.
+- **Statistics:** `ANALYZE` (PostgreSQL), `ANALYZE TABLE` (MySQL) after large data changes so the optimiser plans well.
+- **Indexes:** find unused ones (`pg_stat_user_indexes` with `idx_scan = 0`) and drop them; rebuild bloated ones with `REINDEX CONCURRENTLY`.
+- **Upgrades:** apply minor versions regularly; plan major upgrades before end of support.
+- **Connections:** use poolers (**Practice 1**) and set timeouts so idle-in-transaction sessions get closed.
+
+<Callout kind="tip" title="Good alerts">
+Each alert should have a clear action and a runbook link. Use "for 5 minutes" so a single spike doesn't page anyone, alert on symptoms (latency, errors, disk nearly full) before causes, and review noisy alerts every month.
+</Callout>
+
+## Try it
+
+The playground holds a copy of query statistics, like `pg_stat_statements`, and twelve minutes of samples from an incident. First, where does the time go?
+
+<Sql title="Top queries by total time" setup={STATS} sql={`SELECT id, substr(query, 1, 48) AS query, calls, mean_ms,
+       round(calls * mean_ms / 1000) AS total_s
+FROM statements
+ORDER BY calls * mean_ms DESC;`} />
+
+The slow-looking report (310 ms each) isn't the biggest cost; the member lookup with `lower(email)` is, because it runs 52,000 times without an index on that expression. Next, the incident: connections, cache hit ratio and lag together.
+
+<Sql title="Twelve minutes of an incident" setup={STATS} sql={`SELECT minute, conns,
+       round(100.0 * cache_hits / (cache_hits + disk_reads), 1) AS hit_pct,
+       lag_s
+FROM samples ORDER BY minute;`} />
+
+As the cache hit ratio falls, queries wait on disk, run longer, hold connections longer, and connections climb toward the limit, while the replica falls behind. A new heavy query or a cold cache after a restart often starts exactly this pattern.
+
+## Challenges
+
+<SqlCh setup={STATS} ask="From statements, list the top 3 queries by total time (calls × mean_ms). Show id, total_ms (calls * mean_ms rounded to a whole number) and pct: that query's share of all statements' total time, as a percentage rounded to 1 decimal place. Order by total_ms descending." sol={`SELECT id, round(calls * mean_ms) AS total_ms,
+       round(100.0 * calls * mean_ms / (SELECT SUM(calls * mean_ms) FROM statements), 1) AS pct
+FROM statements
+ORDER BY total_ms DESC
+LIMIT 3;`} ordered start={`SELECT id, round(mean_ms) AS total_ms, 0 AS pct
+FROM statements
+ORDER BY mean_ms DESC
+LIMIT 3;`} />
+
+<SqlCh setup={STATS} ask="Which minutes would breach a warning rule of 'connections above 80% of max_conns or replication lag above 5 seconds'? Return minute, conns and lag_s for those minutes, in order." sol={`SELECT minute, conns, lag_s
+FROM samples
+WHERE conns > 0.8 * max_conns OR lag_s > 5
+ORDER BY minute;`} ordered start={`SELECT minute, conns, lag_s
+FROM samples
+WHERE conns > 80 AND lag_s > 5
+ORDER BY minute;`} />
+
+<JsCh ask="Alert rules often say 'for N samples': fire only when the condition has been true for N samples in a row, and fire once per streak. Write alertStarts(values, limit, n): return the indexes at which an alert fires, that is, the index of the n-th consecutive value above limit in each streak." sol={`function alertStarts(values, limit, n) {
+  const out = [];
+  let run = 0;
+  values.forEach((v, i) => {
+    run = v > limit ? run + 1 : 0;
+    if (run === n) out.push(i);
+  });
+  return out;
+}`} check={`return [
+  alertStarts([41, 44, 52, 63, 78, 86, 91, 95, 83, 61, 47, 43], 80, 3),
+  alertStarts([90, 10, 90, 90, 10, 90, 90, 90, 90], 80, 2),
+  alertStarts([81, 82], 80, 3)
+];`} start={`function alertStarts(values, limit, n) {
+  return values.map((v, i) => v > limit ? i : -1).filter(i => i >= 0);
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["How should you rank queries to find what to optimise first?", ["By slowest single run", "By total time (calls × mean time)", "Alphabetically", "By number of joins"], 1, "Frequent fast queries often cost the most in total."],
+  ["Which PostgreSQL extension records statistics per normalised query?", ["pg_trgm", "pg_stat_statements", "postgis", "pgcrypto"], 1, "MySQL's equivalent is the statement digest summary in performance_schema."],
+  ["Why does a falling cache hit ratio matter?", ["It saves memory", "More reads go to disk, so queries slow down and hold connections longer", "It means fewer users", "It only affects backups"], 1, "Latency and connections usually follow it up."],
+  ["What does autovacuum do in PostgreSQL?", ["Deletes old tables", "Removes dead row versions and protects against transaction ID wraparound", "Backs up the database", "Compresses indexes"], 1, "Tune it; don't turn it off."],
+  ["What makes a good alert?", ["It fires for every spike", "It needs action now, holds for a few minutes before firing and links to a runbook", "It goes to everyone", "It only fires at night"], 1, "Noisy alerts get ignored."],
+]} />
+
+## Exercises
+
+### 1. Read the statistics
+
+Statement 5 in the playground runs `WHERE lower(email) = $1` 52,000 times at 18.5 ms. Suggest a fix and estimate the time saved.
+
+<details>
+<summary>Show the answer</summary>
+
+Add an expression index on `lower(email)` (**Design 8**), or store emails in lower case and index the column. If each call drops to about 0.1 ms, total time falls from about 962 seconds to 5 seconds.
+
+</details>
+
+### 2. Idle in transaction
+
+`pg_stat_activity` shows sessions in state `idle in transaction` for 40 minutes. Why is that harmful, and what can you set?
+
+<details>
+<summary>Show the answer</summary>
+
+They hold locks and keep old row versions visible, so vacuum can't clean up and other writers may wait. Fix the app (commit or roll back promptly) and set `idle_in_transaction_session_timeout` so the server closes such sessions.
+
+</details>
+
+### 3. Design alerts
+
+Pick four alerts for the library database, each with a condition, a duration and the first action.
+
+<details>
+<summary>Show the answer</summary>
+
+For example: p95 latency above 200 ms for 10 minutes (check the top queries and recent deploys); connections above 85% for 5 minutes (look for leaks and long queries, check pool sizes); replication lag above 30 s for 5 minutes (check replica load and network); disk below 15% free (find growth, extend the disk before it fills). Each links to a runbook.
+
+</details>
+
+## Build: a health dashboard for a running database
+
+Run PostgreSQL or MySQL with the library and a small script generating load. Enable `pg_stat_statements` or the performance schema, add an exporter and Prometheus, and build a Grafana dashboard with the six tiles in the figure plus a top-queries table. Add two alert rules with durations, then trigger each one on purpose (open 90 connections; run a heavy report in a loop) and confirm they fire and clear.

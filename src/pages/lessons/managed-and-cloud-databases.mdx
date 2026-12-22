@@ -1,0 +1,178 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Managed and cloud databases"
+track: p
+module: p7
+meta: "about 50 minutes · Amazon RDS and Aurora, Google Cloud SQL, Azure Database, MongoDB Atlas, Supabase and Neon, what the provider does for you and what is still your job, high availability options, serverless databases, how costs add up · a cost estimator in JavaScript · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Most teams today don't install databases on their own servers; they rent them. A managed database takes away patching, backups and failover, but not the schema, the slow queries or the bill. Learn what the main services offer, what you still have to do yourself, how high availability and serverless options work, and how to estimate and keep down the monthly cost."
+---
+import Fig from '../../components/Fig.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Js from '../../components/Js.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const OFFERS = `CREATE TABLE offers (id INTEGER PRIMARY KEY, provider TEXT, size TEXT, vcpu INTEGER, ram_gb INTEGER, hourly REAL);
+INSERT INTO offers VALUES
+ (1, 'Cloud A', 'small', 2, 4, 0.07), (2, 'Cloud A', 'medium', 2, 8, 0.14), (3, 'Cloud A', 'large', 4, 16, 0.29),
+ (4, 'Cloud B', 'db-2-8', 2, 8, 0.12), (5, 'Cloud B', 'db-4-16', 4, 16, 0.25), (6, 'Cloud B', 'db-8-32', 8, 32, 0.50),
+ (7, 'Cloud C', 'M10', 2, 2, 0.08), (8, 'Cloud C', 'M20', 2, 4, 0.20), (9, 'Cloud C', 'M30', 2, 8, 0.54);`;
+
+## The picture
+
+<Fig name="p7-managed" wide caption="Who does what with a managed database. The provider runs the machines and the database software, takes backups and fails over to a standby. Your schema, queries, access rules, restore testing, sizing and costs are still yours." />
+
+Three ideas carry this lesson:
+
+1. **Managed means the operations are done for you, not the design.** Slow queries and missing indexes are just as slow in the cloud.
+2. **High availability, backups and network access are settings you must choose,** and the defaults aren't always what production needs.
+3. **The bill has several parts:** instance hours, storage, I/O, backups, replicas and data transfer. Estimate before you choose.
+
+## The main services
+
+| Service | Engines | Notes |
+| --- | --- | --- |
+| Amazon RDS | PostgreSQL, MySQL, MariaDB, SQL Server, Oracle | Classic managed instances, Multi-AZ standby |
+| Amazon Aurora | MySQL- and PostgreSQL-compatible | Storage replicated across zones, fast replicas, a serverless option |
+| Google Cloud SQL, AlloyDB | MySQL, PostgreSQL, SQL Server; AlloyDB for PostgreSQL | Regional high availability; AlloyDB adds analytics speed-ups |
+| Azure Database | PostgreSQL, MySQL; Azure SQL for SQL Server | Flexible Server with zone-redundant HA |
+| MongoDB Atlas | MongoDB | Replica sets and sharding on AWS, Google Cloud or Azure; search and vector search built in |
+| Supabase | PostgreSQL | Postgres plus auth, storage and an automatic REST/GraphQL API |
+| Neon | PostgreSQL | Serverless: storage separate from compute, scales to zero, database branches |
+| PlanetScale, Turso, Cloudflare D1 | MySQL (Vitess), libSQL/SQLite | Branching workflows and edge-friendly designs |
+| DynamoDB, Firestore, Cosmos DB | Their own models | Fully serverless NoSQL (**Beyond 8**) |
+
+Most of these offer a free tier or trial for learning. Limits change often, so check the provider's current page before you plan around one.
+
+## What you still own
+
+- **Schema, indexes and queries:** the provider's performance dashboards help, but tuning is yours.
+- **Access:** keep the database on a private network (VPC), allow only app servers, require TLS, use least-privilege users (**Practice 2**). A public endpoint with a weak password is how many breaches start.
+- **Backups:** automated backups and point-in-time restore are usually on, but you choose retention, cross-region copies and, above all, you still test restores (**Practice 5**).
+- **High availability:** a standby in another zone (Multi-AZ, regional HA, a 3-node replica set) roughly doubles the instance cost; decide where it's worth it.
+- **Upgrades:** the provider patches minor versions in your maintenance window, but major versions reach end of support and need planning.
+- **Lock-in:** standard engines (PostgreSQL, MySQL, MongoDB) are easy to move; proprietary features and serverless APIs less so.
+
+## Serverless and branching
+
+Serverless databases (Aurora Serverless v2, Neon, Atlas serverless and flex tiers, DynamoDB on-demand) add capacity as load grows and charge for use, some scaling to zero when idle. They're excellent for spiky or small workloads and development databases; for steady heavy load a fixed instance is often cheaper. Watch for cold starts after scaling to zero. Branching (Neon, PlanetScale, Supabase) gives each pull request its own copy of the database, which pairs well with testing (**Practice 8**).
+
+## How costs add up
+
+A monthly bill typically includes:
+
+- compute: instance hours × hourly price (× 2 with a standby, plus each read replica)
+- storage: GB-months, sometimes provisioned I/O or IOPS
+- backups beyond the free allowance (often equal to your storage size)
+- data transfer out of the region or to the internet
+- extras: monitoring retention, proxies, serverless capacity units
+
+Ways to save: right-size after watching real CPU and memory use, stop development databases at night or use scale-to-zero, reserved or committed-use discounts for steady production, keep app and database in the same region, and delete old manual snapshots.
+
+<Callout kind="warn" title="Set a budget alert">
+Every cloud has budget alerts. Set one on day one, at an amount you'd want to hear about. Runaway costs usually come from something forgotten: a large test instance, a replica nobody uses, or traffic leaving the region.
+</Callout>
+
+## Try it
+
+The lab estimates a month's bill from example prices (made up for teaching; real prices vary by provider, region and date). Change the settings and see which part dominates.
+
+<Js title="A monthly cost estimate" code={`function estimate(o) {
+  const hours = 730;                                  // average hours in a month
+  const nodes = 1 + (o.standby ? 1 : 0) + o.replicas;
+  const parts = {
+    compute: o.hourly * hours * nodes,
+    storage: o.storageGb * o.storagePerGb * (1 + o.replicas),
+    backups: Math.max(0, o.backupGb - o.storageGb) * o.backupPerGb,
+    transfer: o.egressGb * o.egressPerGb,
+  };
+  const total = Object.values(parts).reduce((a, b) => a + b, 0);
+  for (const [k, v] of Object.entries(parts)) print(k.padEnd(9), "$" + v.toFixed(2).padStart(8), (100 * v / total).toFixed(0).padStart(3) + "%");
+  print("total    ", "$" + total.toFixed(2).padStart(8));
+  print("");
+}
+const base = { hourly: 0.14, standby: false, replicas: 0, storageGb: 100, storagePerGb: 0.12, backupGb: 300, backupPerGb: 0.02, egressGb: 50, egressPerGb: 0.09 };
+print("development:"); estimate(base);
+print("production with a standby and one read replica:"); estimate({ ...base, standby: true, replicas: 1 });`} />
+
+## Challenges
+
+<SqlCh setup={OFFERS} ask="The library needs at least 8 GB of RAM. From offers, return each provider's cheapest size with ram_gb of at least 8: provider, size, hourly, and monthly (hourly × 730, rounded to 2 decimals). Order by monthly." sol={`SELECT provider, size, hourly, round(hourly * 730, 2) AS monthly
+FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY provider ORDER BY hourly) AS rn
+  FROM offers WHERE ram_gb >= 8
+) WHERE rn = 1
+ORDER BY monthly;`} ordered start={`SELECT provider, size, hourly, round(hourly * 730, 2) AS monthly
+FROM offers
+ORDER BY monthly
+LIMIT 3;`} />
+
+<JsCh ask="Write monthly(o): the cost of a month (730 hours) for a database with o.hourly per node-hour, o.nodes nodes, o.storageGb at o.perGb per GB-month for each node's storage, and o.egressGb at o.perEgressGb. Return the total rounded to 2 decimals (as a number)." sol={`function monthly(o) {
+  const t = o.hourly * 730 * o.nodes + o.storageGb * o.perGb * o.nodes + o.egressGb * o.perEgressGb;
+  return Math.round(t * 100) / 100;
+}`} check={`return [
+  monthly({ hourly: 0.14, nodes: 1, storageGb: 100, perGb: 0.12, egressGb: 50, perEgressGb: 0.09 }),
+  monthly({ hourly: 0.14, nodes: 3, storageGb: 100, perGb: 0.12, egressGb: 50, perEgressGb: 0.09 }),
+  monthly({ hourly: 0.5, nodes: 2, storageGb: 1000, perGb: 0.1, egressGb: 0, perEgressGb: 0.09 })
+];`} start={`function monthly(o) {
+  return o.hourly * 730;
+}`} />
+
+<JsCh ask="Write rightSize(sizes, need): sizes is a list of {name, vcpu, ramGb, hourly}; need has peakCpu (vCPUs used at peak) and workingSetGb (hot data that should fit in memory). Pick the cheapest size with vcpu at least peakCpu × 1.3 and ramGb at least workingSetGb × 1.25 (headroom). Return its name, or null if none fits." sol={`function rightSize(sizes, need) {
+  const ok = sizes.filter(s => s.vcpu >= need.peakCpu * 1.3 && s.ramGb >= need.workingSetGb * 1.25);
+  ok.sort((a, b) => a.hourly - b.hourly);
+  return ok.length ? ok[0].name : null;
+}`} check={`const sizes = [{ name: "small", vcpu: 2, ramGb: 4, hourly: 0.07 }, { name: "medium", vcpu: 2, ramGb: 8, hourly: 0.14 }, { name: "large", vcpu: 4, ramGb: 16, hourly: 0.29 }, { name: "xlarge", vcpu: 8, ramGb: 32, hourly: 0.58 }];
+return [rightSize(sizes, { peakCpu: 1.2, workingSetGb: 5 }), rightSize(sizes, { peakCpu: 1.6, workingSetGb: 5 }), rightSize(sizes, { peakCpu: 3, workingSetGb: 20 }), rightSize(sizes, { peakCpu: 7, workingSetGb: 30 })];`} start={`function rightSize(sizes, need) {
+  return sizes[0].name;
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Which of these is still your job on a managed database?", ["Replacing failed disks", "Installing minor patches", "Indexes and slow queries", "Running the standby server"], 2, "Design and tuning stay with you."],
+  ["What does a Multi-AZ or regional high-availability setting give you?", ["Faster queries", "A standby in another zone that takes over if the primary fails", "Free backups", "Unlimited storage"], 1, "It roughly doubles the instance cost."],
+  ["When is a serverless database a good fit?", ["Steady heavy load all day", "Spiky or small workloads and development databases", "Never", "Only for analytics"], 1, "For steady heavy load, a fixed instance is usually cheaper."],
+  ["Which is a common surprise on a cloud database bill?", ["Free tier usage", "Data transfer out of the region, and forgotten replicas or test instances", "Index count", "Number of tables"], 1, "Set budget alerts and keep app and database in one region."],
+  ["Why keep the database on a private network?", ["It's faster to type", "So only your app servers can reach it, not the whole internet", "Providers require it", "For cheaper storage"], 1, "Public endpoints with weak passwords are a common breach."],
+]} />
+
+## Exercises
+
+### 1. The forgotten replica
+
+A team's bill doubled. They find a read replica created for a one-off report three months ago and a 2 TB manual snapshot. What should they do, and how do they stop it happening again?
+
+<details>
+<summary>Show the answer</summary>
+
+Delete the replica and the old snapshot (after checking nobody uses them). Prevent repeats with budget alerts, tags showing owner and purpose on every resource, a monthly cost review, and infrastructure as code so unused resources are visible.
+
+</details>
+
+### 2. Choose a plan
+
+A student project with a few users, a startup's main PostgreSQL database, and a nightly analytics job over 500 GB. Which kind of managed offering suits each?
+
+<details>
+<summary>Show the answer</summary>
+
+Student project: a free or serverless tier (Neon, Supabase, Atlas free tier). Startup: a managed instance with a standby in another zone, point-in-time restore and a private network. Nightly analytics: a read replica or a separate warehouse (**Design 10**) so heavy queries don't slow the main database; serverless can work if it runs only at night.
+
+</details>
+
+### 3. Moving off
+
+Your app uses Aurora PostgreSQL. What makes moving to another provider easy or hard?
+
+<details>
+<summary>Show the answer</summary>
+
+Easy: it's PostgreSQL-compatible, so `pg_dump`/restore or logical replication can move the data, and standard SQL works. Harder: anything tied to the provider (IAM authentication, Aurora-specific features, the provider's proxy, Lambda integrations), and downtime for very large data, which logical replication can reduce.
+
+</details>
+
+## Build: deploy the library to a free managed database
+
+Create a free-tier or serverless PostgreSQL (or MongoDB Atlas) database, restrict network access to your own IP, require TLS, create an app user with least privilege, load the library schema and data with your migration tool, and connect your command-line app from **Practice 1** using an environment variable. Turn on a budget alert, then write down what the provider does for you and what you'd still have to do for production.

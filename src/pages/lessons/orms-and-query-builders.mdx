@@ -1,0 +1,226 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "ORMs and query builders"
+track: p
+module: p3
+meta: "about 60 minutes · what an ORM does, Prisma, SQLAlchemy, Entity Framework and Mongoose side by side, query builders, the N+1 problem and eager loading, when to write raw SQL · a tiny ORM that counts its queries · 3 challenges · 5-question quiz · 3 exercises"
+lede: "An object-relational mapper lets you work with classes and objects while it writes the SQL. That saves a lot of code, and it also hides what is really sent to the database. Learn what ORMs and query builders do, how the main ones look in TypeScript, Python, C# and for MongoDB, how to spot and fix the N+1 problem, and when plain SQL is the better tool."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Js from '../../components/Js.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="p3-orm" wide caption="An ORM maps classes to tables and objects to rows. Reading member.loans for each member in a loop sends one query per member (the N+1 problem); asking for the loans up front sends one or two queries in total." />
+
+Three ideas carry this lesson:
+
+1. **An ORM is a translator.** Classes map to tables, properties to columns, references to foreign keys; method calls become SQL.
+2. **Always know what SQL it sends.** Turn on query logging while you develop. Most ORM performance problems are visible in the log at once.
+3. **Use the right level for the job.** ORM for everyday create, read, update and delete; a query builder or raw SQL for reports and tricky queries.
+
+## What an ORM does
+
+- **Mapping:** a `Book` class with `title` and `author` matches a `books` table with a foreign key.
+- **Queries:** `Book.where(genre: "Fiction")` becomes `SELECT ... WHERE genre = $1`, always parameterised.
+- **Change tracking and unit of work:** you change objects, then `save` or `commit` writes only what changed, in one transaction.
+- **Relationships:** `member.loans` loads related rows, either when you touch it (lazy) or up front (eager).
+- **Migrations:** most ORMs generate schema changes from your classes (**Practice 4**).
+
+A **query builder** (Knex, Kysely, jOOQ, SQLAlchemy Core) stops halfway: you build SQL with functions and get rows back, without objects that track changes.
+
+## Four ORMs side by side
+
+The same query in each: Dhaka members with their open loans and book titles.
+
+```ts
+// Prisma (TypeScript)
+const members = await prisma.member.findMany({
+  where: { city: "Dhaka" },
+  include: { loans: { where: { returned: null }, include: { book: true } } },
+});
+```
+
+```python
+# SQLAlchemy 2 (Python)
+stmt = (select(Member).where(Member.city == "Dhaka")
+        .options(selectinload(Member.loans.and_(Loan.returned.is_(None))).joinedload(Loan.book)))
+members = session.scalars(stmt).all()
+```
+
+```csharp
+// Entity Framework Core (C#)
+var members = await db.Members
+    .Where(m => m.City == "Dhaka")
+    .Include(m => m.Loans.Where(l => l.Returned == null)).ThenInclude(l => l.Book)
+    .ToListAsync();
+```
+
+```js
+// Mongoose (MongoDB, JavaScript)
+const members = await Member.find({ city: "Dhaka" })
+  .populate({ path: "loans", match: { returned: null }, populate: { path: "book" } });
+```
+
+Mongoose maps documents rather than rows, but it has the same trade-offs: `populate` runs extra queries, much like eager loading.
+
+## The N+1 problem
+
+```python
+for m in session.scalars(select(Member)):   # 1 query
+    print(m.name, len(m.loans))              # +1 query per member, lazily
+```
+
+With 6 members that's 7 queries; with 10,000 it's 10,001, each a network round trip. The fix is to tell the ORM what you'll need: `include`, `Include`, `selectinload`/`joinedload`, `populate`. That becomes one join or one `WHERE member_id IN (...)` query. For counts and totals, ask the database to aggregate instead of loading rows at all.
+
+## When to write SQL
+
+Reach for raw SQL (still with parameters) or a query builder when you need window functions, CTEs, bulk updates, database-specific features such as `ON CONFLICT` or full-text search, or a report that would load thousands of objects only to count them. Every ORM has an escape hatch: `prisma.$queryRaw`, `session.execute(text(...))`, `FromSql`, `Model.aggregate`. Keep the rest of the app on the ORM.
+
+<Callout kind="tip" title="Habits that keep ORMs fast">
+Log the SQL in development, select only the columns you need for large lists, paginate everything, put indexes on foreign keys, and write a test that fails when an endpoint sends more than a set number of queries.
+</Callout>
+
+## Try it
+
+The lab is a tiny ORM over a few members and loans. It counts every query it "sends". The first loop uses lazy loading; the second asks for the loans up front.
+
+<Js title="Counting an ORM's queries" code={`const tables = {
+  members: [{ id: 1, name: "Ayesha" }, { id: 2, name: "Tanvir" }, { id: 3, name: "Nusrat" }, { id: 4, name: "Rafi" }, { id: 5, name: "Maya" }, { id: 6, name: "Sam" }],
+  loans: [[1,1],[2,1],[3,2],[4,2],[5,3],[6,3],[7,4],[8,5],[9,5],[10,1],[11,3],[12,4],[13,2],[14,5],[15,1]].map(([id, m]) => ({ id, member_id: m })),
+};
+const log = [];
+function query(sql, rows) { log.push(sql); return rows; }
+
+class Member {
+  constructor(row, loans) { Object.assign(this, row); this._loans = loans; }
+  get loans() {                 // lazy: load on first use
+    if (!this._loans) this._loans = query("SELECT * FROM loans WHERE member_id = " + this.id, tables.loans.filter(l => l.member_id === this.id));
+    return this._loans;
+  }
+  static all() { return query("SELECT * FROM members", tables.members).map(r => new Member(r)); }
+  static allWithLoans() {       // eager: two queries in total
+    const ms = Member.all();
+    const ids = ms.map(m => m.id);
+    const ls = query("SELECT * FROM loans WHERE member_id IN (" + ids.join(", ") + ")", tables.loans.filter(l => ids.includes(l.member_id)));
+    for (const m of ms) m._loans = ls.filter(l => l.member_id === m.id);
+    return ms;
+  }
+}
+
+for (const m of Member.all()) m.loans.length;
+print("lazy:", log.length, "queries"); log.forEach(q => print("  " + q));
+log.length = 0;
+const counts = Member.allWithLoans().map(m => m.name + " " + m.loans.length);
+print("eager:", log.length, "queries"); log.forEach(q => print("  " + q));
+print(counts.join(", "));`} />
+
+The same report in SQL is a single query. The database does the counting, and Sam, with no loans, still appears thanks to the left join.
+
+<Sql title="Let the database aggregate" sql={`SELECT m.name, COUNT(l.id) AS loans
+FROM members m LEFT JOIN loans l ON l.member_id = m.id
+GROUP BY m.id
+ORDER BY m.id;`} />
+
+## Challenges
+
+<SqlCh ask="An ORM page lists each book with its author's name and how many times it was borrowed, using one query per book. Replace it with one query: title, author (the author's name, NULL for Beowulf), times (loan count, 0 when never borrowed), for every book, ordered by times descending then title." sol={`SELECT b.title, a.name AS author, COUNT(l.id) AS times
+FROM books b
+LEFT JOIN authors a ON a.id = b.author_id
+LEFT JOIN loans l ON l.book_id = b.id
+GROUP BY b.id
+ORDER BY times DESC, b.title;`} start={`SELECT b.title, a.name AS author, COUNT(*) AS times
+FROM books b
+JOIN authors a ON a.id = b.author_id
+JOIN loans l ON l.book_id = b.id
+GROUP BY b.id
+ORDER BY times DESC, b.title;`} />
+
+<JsCh ask="Write a tiny query builder. from(table) returns an object with where(column, value), orderBy(column) and toSQL(). where can be called several times and joins conditions with AND using $1, $2 … placeholders; toSQL returns [sql, params]. Format: SELECT * FROM table WHERE a = $1 AND b = $2 ORDER BY c (leave out WHERE or ORDER BY when unused)." sol={`function from(table) {
+  const conds = [], params = [];
+  let order = null;
+  const q = {
+    where(col, val) { params.push(val); conds.push(col + " = $" + params.length); return q; },
+    orderBy(col) { order = col; return q; },
+    toSQL() {
+      let sql = "SELECT * FROM " + table;
+      if (conds.length) sql += " WHERE " + conds.join(" AND ");
+      if (order) sql += " ORDER BY " + order;
+      return [sql, params];
+    },
+  };
+  return q;
+}`} check={`return [
+  from("members").where("city", "Dhaka").where("id", 3).orderBy("name").toSQL(),
+  from("books").toSQL(),
+  from("loans").orderBy("loaned").toSQL()
+];`} start={`function from(table) {
+  const q = { where() { return q; }, orderBy() { return q; }, toSQL() { return ["SELECT * FROM " + table, []]; } };
+  return q;
+}`} />
+
+<JsCh ask="Batching fixes N+1 inside an app too (this is what tools such as DataLoader do). Write groupBy(rows, key), which returns a Map from each value of row[key] to the array of rows with that value, keeping their order. Then loansFor(ids, allLoans) returns an array with one entry per id: the loans for that id (an empty array when none)." sol={`function groupBy(rows, key) {
+  const m = new Map();
+  for (const r of rows) { if (!m.has(r[key])) m.set(r[key], []); m.get(r[key]).push(r); }
+  return m;
+}
+function loansFor(ids, allLoans) {
+  const g = groupBy(allLoans, "member_id");
+  return ids.map(id => g.get(id) || []);
+}`} check={`const loans = [{ id: 1, member_id: 1 }, { id: 3, member_id: 2 }, { id: 2, member_id: 1 }, { id: 4, member_id: 2 }];
+return loansFor([1, 6, 2], loans).map(ls => ls.map(l => l.id));`} start={`function groupBy(rows, key) { return new Map(); }
+function loansFor(ids, allLoans) { return ids.map(() => allLoans); }`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What is the N+1 problem?", ["A missing index", "Loading a list with one query, then one more query per item to load related data", "A join returning one extra row", "An off-by-one bug"], 1, "Eager loading or batching turns it into one or two queries."],
+  ["How do you usually fix N+1 in an ORM?", ["Add more servers", "Ask for the related data up front (include, Include, selectinload, populate)", "Use raw SQL everywhere", "Turn off the cache"], 1, "Tell the ORM what you'll need before the loop."],
+  ["Do ORMs protect against SQL injection?", ["No, never", "Yes, their normal queries use parameters, but raw-SQL methods with string concatenation don't", "Only Prisma does", "Only for MongoDB"], 1, "The escape hatches need the same care as hand-written SQL."],
+  ["What's the difference between a query builder and a full ORM?", ["None", "A query builder helps you write SQL and returns rows; an ORM also maps rows to tracked objects and relationships", "Query builders only work with MongoDB", "ORMs can't run joins"], 1, "Knex, Kysely and jOOQ are builders; Prisma, EF Core and Hibernate are ORMs."],
+  ["Which task suits raw SQL best?", ["Creating one member", "A monthly report with window functions over 2 million rows", "Updating one book's title", "Deleting one loan"], 1, "Let the database do heavy analysis in one statement."],
+]} />
+
+## Exercises
+
+### 1. Read the log
+
+A page shows 50 books and their authors. The SQL log shows `SELECT * FROM books LIMIT 50` followed by 50 lines of `SELECT * FROM authors WHERE id = $1`. What's happening and what do you change?
+
+<details>
+<summary>Show the answer</summary>
+
+N+1: the author is loaded lazily for each book. Include the author in the first query (a join, or one `WHERE id IN (...)` query), for example `include: { author: true }` in Prisma or `.Include(b => b.Author)` in EF Core.
+
+</details>
+
+### 2. Too eager
+
+A developer adds `include` for loans, books, authors and every member's full history on the members list page, and it gets slower. Why?
+
+<details>
+<summary>Show the answer</summary>
+
+Eager loading everything moves huge amounts of data the page doesn't show, and big joins multiply rows (one row per loan per book). Load only what the page displays, select fewer columns, paginate, and fetch details when the user opens one member.
+
+</details>
+
+### 3. Pick the tool
+
+For each, ORM, query builder or raw SQL? (a) a sign-up form, (b) a dashboard with running totals per month, (c) a search screen with optional filters the user can combine.
+
+<details>
+<summary>Show the answer</summary>
+
+(a) ORM: simple create with validation. (b) Raw SQL or a view with window functions. (c) A query builder (or the ORM's builder API) is ideal for adding conditions one at a time, safely parameterised.
+
+</details>
+
+## Build: the same feature with raw SQL, a query builder and an ORM
+
+Implement "member page: details, open loans with titles, and total loans" three times in one language: raw SQL with parameters, a query builder (Knex, Kysely, SQLAlchemy Core or jOOQ) and an ORM (Prisma, SQLAlchemy ORM, EF Core or Hibernate). Log the SQL each sends, count the queries, and write a paragraph on readability, safety and speed.
