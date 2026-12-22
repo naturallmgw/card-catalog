@@ -15,13 +15,18 @@ WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200000)
 INSERT INTO readings SELECT i, (i * 7919) % 5000, ((i * 104729) % 10000) / 100.0, date('2026-01-01', '+' || (i % 365) || ' days') FROM n;`,
 };
 
-async function newDb(extra) {
+// o: { extra: 'big', setup: 'SQL…', blank: true }. Foreign keys are enforced, as in MySQL and PostgreSQL.
+async function newDb(o = {}) {
+  if (typeof o === 'string') o = { extra: o };
   const SQL = await getSQL();
   const db = new SQL.Database();
-  db.exec(SQL_SETUP);
-  if (extra) for (const k of extra.split(/\s+/)) if (EXTRA[k]) db.exec(EXTRA[k]);
+  if (!o.blank) db.exec(SQL_SETUP);
+  if (o.extra) for (const k of o.extra.split(/\s+/)) if (EXTRA[k]) db.exec(EXTRA[k]);
+  db.exec('PRAGMA foreign_keys = ON;');
+  if (o.setup) db.exec(o.setup);
   return db;
 }
+const optsOf = (d) => ({ extra: d.extra, setup: d.setup, blank: d.blank === '1' });
 
 const isNum = (v) => typeof v === 'number';
 function table(rs, cls = '') {
@@ -29,22 +34,28 @@ function table(rs, cls = '') {
   return `<table class="ledger ${cls}"><thead><tr>${rs.columns.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${rs.values.map((r) => `<tr>${r.map((v) => v === null ? '<td class="null">NULL</td>' : `<td${isNum(v) ? ' class="num"' : ''}>${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
 }
 
+// Runs statement by statement, so results before an error are still shown.
 function run(db, sql) {
-  const t0 = performance.now();
+  const t0 = performance.now(), res = [];
+  let changed = 0;
   try {
-    const res = db.exec(sql);
-    const ms = performance.now() - t0;
-    return { res, ms, changed: db.getRowsModified() };
+    for (const st of db.iterateStatements(sql)) {
+      const cols = st.getColumnNames(), vals = [];
+      while (st.step()) vals.push(st.get());
+      if (cols.length) res.push({ columns: cols, values: vals }); else changed += db.getRowsModified();
+    }
   } catch (e) {
-    return { err: e.message || String(e), ms: performance.now() - t0 };
+    return { res, err: e.message || String(e), ms: performance.now() - t0, changed };
   }
+  return { res, ms: performance.now() - t0, changed };
 }
 
 function render(out, r) {
-  if (r.err) { out.innerHTML = `<p class="msg"><span class="err">Error:</span> ${esc(r.err)}</p>`; return; }
   const time = r.ms < 1 ? 'under 1 ms' : `${r.ms.toFixed(r.ms < 10 ? 1 : 0)} ms`;
-  if (!r.res.length) { out.innerHTML = `<p class="msg"><span class="ok">Done.</span> ${r.changed ? `${r.changed} row${r.changed === 1 ? '' : 's'} changed. ` : ''}No rows to show. (${time})</p>`; return; }
-  out.innerHTML = r.res.map((rs, i) => `<div class="rs"><p class="cap">${r.res.length > 1 ? `Result ${i + 1} · ` : ''}${rs.values.length} row${rs.values.length === 1 ? '' : 's'} · ${time}</p>${table(rs)}</div>`).join('');
+  let h = r.res.map((rs, i) => `<div class="rs"><p class="cap">${r.res.length > 1 ? `Result ${i + 1} · ` : ''}${rs.values.length} row${rs.values.length === 1 ? '' : 's'} · ${time}</p>${table(rs)}</div>`).join('');
+  if (r.err) h += `<p class="msg"><span class="err">Error:</span> ${esc(r.err)}</p>`;
+  else if (!r.res.length) h = `<p class="msg"><span class="ok">Done.</span> ${r.changed ? `${r.changed} row${r.changed === 1 ? '' : 's'} changed. ` : ''}No rows to show. (${time})</p>`;
+  out.innerHTML = h;
 }
 
 // ---------- playground ----------
@@ -59,11 +70,12 @@ $$('.sqlpg').forEach(async (el) => {
   const ta = $('textarea', el), out = $('.pg-out', el);
   ta.value = start;
   let db;
-  try { db = await newDb(el.dataset.extra); } catch (e) { out.innerHTML = `<p class="msg"><span class="err">Could not load SQLite:</span> ${esc(e.message || e)}</p>`; return; }
+  const opts = optsOf(el.dataset);
+  try { db = await newDb(opts); } catch (e) { out.innerHTML = `<p class="msg"><span class="err">Could not load SQLite:</span> ${esc(e.message || e)}</p>`; return; }
   const schema = () => {
-    const tabs = db.exec("SELECT name FROM sqlite_master WHERE type='table' ORDER BY rowid")[0];
+    const tabs = db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND NOT (name GLOB '*_data' OR name GLOB '*_idx' OR name GLOB '*_content' OR name GLOB '*_docsize' OR name GLOB '*_config') ORDER BY rowid")[0];
     $('.schema', el).innerHTML = tabs ? tabs.values.map(([t]) => {
-      const cols = db.exec(`PRAGMA table_info(${t})`)[0].values.map((c) => c[1]);
+      const cols = db.exec(`PRAGMA table_info("${t}")`)[0].values.map((c) => c[1]);
       return `<button type="button" data-t="${esc(t)}"><b>${esc(t)}</b>${esc(cols.join(', '))}</button>`;
     }).join('') : '';
   };
@@ -72,7 +84,7 @@ $$('.sqlpg').forEach(async (el) => {
   go();
   $('.run', el).onclick = go;
   $('.rq', el).onclick = () => { ta.value = start; ta.focus(); };
-  $('.rd', el).onclick = async () => { db.close(); db = await newDb(el.dataset.extra); schema(); out.innerHTML = '<p class="msg"><span class="ok">Data reset</span> to the original library.</p>'; };
+  $('.rd', el).onclick = async () => { db.close(); db = await newDb(opts); schema(); out.innerHTML = `<p class="msg"><span class="ok">Data reset</span> to ${opts.blank ? 'an empty database' : 'the original data'}.</p>`; };
   $('.schema', el).addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; ta.value = `SELECT * FROM ${b.dataset.t};`; go(); });
   editorKeys(ta, go);
 });
@@ -98,7 +110,10 @@ function sameResult(a, b, o) {
 }
 
 $$('.sqlch').forEach(async (el, n) => {
-  const c = CH[el.dataset.c]; if (!c) return;
+  const d = el.dataset;
+  const c = d.ask ? { ask: d.ask, sol: d.sol, start: d.start || '', ordered: d.ordered === '1', anyColOrder: d.anycol === '1', check: d.check, opts: optsOf(d) } : CH[d.c];
+  if (!c) return;
+  c.opts ||= { extra: c.extra };
   el.classList.add('chal');
   el.innerHTML = `<div class="ch-h"><p>${esc(c.ask)}</p><span class="cn">Challenge ${esc(el.dataset.n || n + 1)}</span><span class="st">SOLVED</span></div>
 <div class="pg-ed"><textarea spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Your query"></textarea></div>
@@ -106,18 +121,21 @@ $$('.sqlch').forEach(async (el, n) => {
 <p class="verdict" aria-live="polite"></p><div class="pg-out res"></div>`;
   const ta = $('textarea', el), out = $('.res', el), v = $('.verdict', el);
   ta.value = c.start;
-  let db, sdb;
-  const ready = (async () => { db = await newDb(c.extra); if (!c.last) { sdb = await newDb(c.extra); } })();
+  let db;
+  let want;
+  const ready = (async () => { if (!c.last) { const sdb = await newDb(c.opts); const w = sdb.exec(c.sol); want = c.check ? sdb.exec(c.check).pop() : w.pop(); sdb.close(); } })();
   const go = async () => {
     await ready;
+    if (db) db.close();
+    db = await newDb(c.opts);  // every check starts from fresh data
     const r = run(db, ta.value); render(out, r);
     if (c.last) { v.className = 'verdict'; v.textContent = ''; return; }
-    if (r.err) { v.className = 'verdict bad'; v.textContent = 'Fix the error first.'; return; }
-    const want = sdb.exec(c.sol).pop();
-    const got = r.res[r.res.length - 1];
-    const s = sameResult(got, want, c);
+    if (r.err) { v.className = 'verdict bad'; v.textContent = 'Fix the error first.'; el.classList.remove('solved'); return; }
+    let got = r.res[r.res.length - 1];
+    if (c.check) { try { got = db.exec(c.check).pop(); } catch (e) { got = null; } }
+    const s = sameResult(got, want || { columns: [], values: [] }, c);
     v.className = 'verdict ' + (s.ok ? 'good' : 'bad');
-    v.textContent = s.ok ? 'Correct. That matches the answer exactly.' : s.why;
+    v.textContent = s.ok ? 'Correct. That matches the answer exactly.' : (c.check ? `Checked by running ${c.check.trim()} afterwards. ` : '') + s.why;
     el.classList.toggle('solved', s.ok);
   };
   $('.run', el).onclick = go;

@@ -1,0 +1,7 @@
+---
+// An auto-checked SQL challenge. The learner's last result is compared with the result of sol.
+// check = a query run after both (for INSERT/UPDATE/CREATE challenges); ordered = row order matters;
+// anycol = each row's values may come in any order.
+const { ask, sol, start = '', ordered = false, anycol = false, check, setup, blank = false, extra } = Astro.props;
+---
+<div class="sqlch" data-ask={ask} data-sol={sol} data-start={start} data-ordered={ordered ? '1' : undefined} data-anycol={anycol ? '1' : undefined} data-check={check} data-setup={setup} data-blank={blank ? '1' : undefined} data-extra={extra}></div>

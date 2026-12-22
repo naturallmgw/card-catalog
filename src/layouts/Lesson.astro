@@ -2,8 +2,13 @@
 // Layout for every lesson. Each lesson is an .mdx file in src/pages/lessons/
 // whose frontmatter sets: title, track, module, meta, lede, and optionally next.
 import Base from './Base.astro';
-import { T, LEVELS, label } from '../data/curriculum.js';
+import { T, LEVELS, ALL, label } from '../data/curriculum.js';
 const { frontmatter: f } = Astro.props;
+// previous and next lessons follow the catalogue order
+const ready = ALL.filter((m) => m.lesson);
+const at = ready.findIndex((m) => m.id === f.module);
+const prev = at > 0 ? ready[at - 1] : null;
+const nxt = at >= 0 && at < ready.length - 1 ? ready[at + 1] : null;
 const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
 const track = T.find((t) => t.id === f.track);
 const mod = track.mods.find((m) => m[0] === f.module);
@@ -24,7 +29,8 @@ const [lvName] = LEVELS[mod[2]];
       <div class="prose"><slot /></div>
       <div class="lfoot">
         <button class="done" type="button" data-m={f.module} aria-pressed="false">Stamp it done</button>
-        {f.next && <a class="btn pri" href={`${base}${f.next.href}`}>{f.next.label} <span aria-hidden="true">→</span></a>}
+        {nxt && <a class="btn pri" href={`${base}lessons/${nxt.lesson}/`}>Next: {label(nxt.id)} · {nxt.title} <span aria-hidden="true">→</span></a>}
+        {prev && <a class="btn" href={`${base}lessons/${prev.lesson}/`}><span aria-hidden="true">←</span> {label(prev.id)} · {prev.title}</a>}
         <a class="btn" href={`${base}#track-${f.track}`}>Back to the catalog</a>
       </div>
     </div>

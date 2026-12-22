@@ -1,0 +1,205 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "What a database is"
+track: f
+module: f1
+meta: "about 30 minutes · live playground · 5-question quiz · 3 exercises"
+lede: "Almost every app you use keeps its data in a database: your messages, your game saves, your bank balance. Find out what a database actually is, why apps don't just write files, how a client talks to a database server, and where databases sit inside a web app, a phone app and a game. Then run your first query against a real database in your browser."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="f1-layers" wide caption="Most databases are <b>servers</b>: programs that sit apart from your app and answer questions sent over the network. Some, like SQLite, are <b>embedded</b>: a library inside your program that reads and writes one file. Either way, the database does the hard parts so your code doesn't have to." />
+
+Three ideas carry this lesson:
+
+1. **A database is organised data plus the software that looks after it.** The data sits in files on disk, but you never touch those files. You ask the database management system (the DBMS) and it reads and writes them for you.
+2. **You ask in a query language.** Instead of writing a loop that opens a file and searches it, you describe *what* you want, such as "every book borrowed by Ayesha", and the database works out *how* to find it.
+3. **It guarantees things files can't.** Many users at once, no half-finished changes after a crash, rules that refuse bad data, and fast lookups even with billions of rows.
+
+## Why not just use files?
+
+Imagine a small library app that keeps its loans in a text file, one line per loan:
+
+```text
+2026-09-01,Ayesha Rahman,One Hundred Years of Solitude,returned 2026-09-14
+2026-09-03,Tanvir Hasan,Beloved,returned 2026-09-20
+2026-10-02,Tanvir Hasan,Things Fall Apart,
+```
+
+It works on day one. Then the problems start:
+
+| Problem | What goes wrong with a plain file | What a database does |
+|---|---|---|
+| **Finding things** | To find Tanvir's loans you read every line. A million lines, a million reads. | Indexes jump straight to the matching rows. |
+| **Two users at once** | Two librarians save at the same moment and one overwrites the other. | Locks and transactions keep both changes. |
+| **Crashes** | The power goes off halfway through writing a line. The file is now corrupt. | A write-ahead log means every change is all or nothing. |
+| **Bad data** | Someone types "Tanvr" or a date of "2026-13-45". Nothing stops them. | Types, constraints and foreign keys refuse it. |
+| **Changing the format** | Add a column and every program that reads the file breaks. | The schema can change without rewriting every program. |
+| **Security** | Anyone who can read the file can read everything. | Users, roles and permissions per table. |
+
+Each of these is solvable in your own code, but solving all of them properly takes years. That is exactly what a database is: those years of work, packaged.
+
+<Callout kind="note" title="Words you'll meet">
+
+- **Database**: the organised collection of data.
+- **DBMS** (database management system): the software, such as MySQL, PostgreSQL, MongoDB or SQLite. People often say "database" for both.
+- **Query**: a request to read or change data.
+- **Schema**: the shape of the data, such as which tables exist and what columns they have.
+
+</Callout>
+
+## Servers, clients and embedded databases
+
+Most databases you'll use, MySQL, PostgreSQL and MongoDB among them, run as a **server**: a long-running program that listens on a network port (MySQL on 3306, PostgreSQL on 5432, MongoDB on 27017). Your app is a **client**. It opens a connection, sends a query as text, and gets rows back.
+
+```text
+your app  ──"SELECT title FROM books WHERE year < 1920"──▶  database server
+your app  ◀──────────── 5 rows ──────────────────────────  database server
+```
+
+Because the server is separate, many clients can use it at once: the website, the phone app, a nightly report and you at a command line, all looking at the same data.
+
+An **embedded** database is different. SQLite is not a server at all; it's a library compiled into your program, and the whole database is one file. There's no network and no setup, which is why it's inside every phone, every web browser and many games. The playground on this page is SQLite, running inside your browser tab.
+
+| | Server (MySQL, PostgreSQL, MongoDB) | Embedded (SQLite) |
+|---|---|---|
+| Runs as | A separate program, often on another machine | Part of your program |
+| Talks over | The network, with a username and password | Function calls |
+| Many users at once | Yes, it's built for that | One app, a few writers at most |
+| Typical home | Websites, company systems | Phones, browsers, games, desktop apps |
+
+## Where databases sit in real apps
+
+- **A web app.** The browser talks to your web server; the web server talks to the database. The browser never connects to the database directly, because then anyone could send it any query.
+- **A phone app.** Usually both: a small SQLite database on the phone for offline use, and a server database behind an API that keeps everyone's data in sync.
+- **A game.** Save files are often SQLite. Online games keep accounts, inventories and leaderboards in server databases, with a fast in-memory store such as Redis for live scores.
+
+## What a query language looks like
+
+The most common query language is **SQL** (often said "sequel"). Here is a question and its answer, side by side:
+
+```sql
+-- Which books were written before 1920, oldest first?
+SELECT title, year
+FROM books
+WHERE year < 1920
+ORDER BY year;
+```
+
+Notice what's missing: there's no loop, no file name and no instruction about *how* to search. SQL is **declarative**: you describe the result and the database chooses the method. The same query works whether the table has 17 rows or 17 billion, and the database might answer it in completely different ways for each.
+
+MongoDB uses a different language built from JSON-like objects, and other databases have their own. The ideas carry over: you describe what you want, and the system finds it.
+
+## Try it
+
+This is a real SQLite database with the library used throughout Card Catalog: `authors`, `books`, `members` and `loans`. Press **Run**, then change the query. Try `year < 1950`, or replace `title, year` with `*` to see every column. Click a table name to see all its rows.
+
+<Sql title="Your first queries" sql={`-- Which books were written before 1920, oldest first?
+SELECT title, year
+FROM books
+WHERE year < 1920
+ORDER BY year;`} />
+
+A few more to paste in:
+
+```sql
+SELECT name, city FROM members;                    -- every member
+SELECT COUNT(*) FROM loans WHERE returned IS NULL;  -- books out right now
+SELECT genre, COUNT(*) FROM books GROUP BY genre;   -- books per genre
+```
+
+Don't worry about the details yet; the SQL drawer teaches every part. The point is how little you have to say.
+
+## The main families of database
+
+You'll meet these all through the course. The next card, **Basics 2**, shows the same data in each.
+
+| Family | Stores data as | Examples |
+|---|---|---|
+| Relational | Tables of rows and columns, linked by keys | MySQL, PostgreSQL, SQLite, SQL Server, Oracle |
+| Document | JSON-like documents | MongoDB, Firestore, CouchDB |
+| Key-value | A value looked up by a key | Redis, DynamoDB, etcd |
+| Wide-column | Rows grouped into partitions | Cassandra, ScyllaDB, HBase |
+| Graph | Nodes and relationships | Neo4j, Amazon Neptune |
+| Search | An inverted index of words | Elasticsearch, OpenSearch |
+| Time-series | Measurements over time | TimescaleDB, InfluxDB |
+| Vector | Lists of numbers that capture meaning | pgvector, Pinecone, Qdrant |
+
+Relational databases are the default for most apps and the place this course starts.
+
+## Check yourself
+
+<Quiz q={[
+  ["What is the difference between a database and a DBMS?", ["There is none", "The database is the data; the DBMS is the software that manages it", "A DBMS is a kind of file", "A database is always a server"], 1, "The database is the organised data. The DBMS (MySQL, PostgreSQL, MongoDB, SQLite) is the program that stores it, answers queries and protects it. In everyday speech people say 'database' for both."],
+  ["Why does a web app talk to the database through its own server instead of letting the browser connect directly?", ["Browsers can't send text", "Databases only accept one client", "Anyone could send the database any query, including ones that read or delete everything", "It's faster"], 2, "The web server decides which queries are allowed and checks who is asking. A database open to the internet is one of the commonest causes of data leaks."],
+  ["SQL is called declarative. What does that mean?", ["You declare variables first", "You say what result you want, not how to find it", "Every statement must be declared in a schema", "It only reads data"], 1, "You describe the rows you want; the database's planner decides whether to scan a table, use an index, or join in a particular order."],
+  ["Which is an embedded database?", ["PostgreSQL", "MongoDB", "SQLite", "MySQL"], 2, "SQLite is a library inside your program, storing the whole database in one file. The others run as separate servers."],
+  ["Two people save changes to the same text file at the same moment. What usually happens?", ["Both changes are kept", "One change silently overwrites the other", "The file locks itself", "The operating system merges them"], 1, "Plain files have no idea about concurrent users. Databases use locks and transactions so both changes survive, or one waits and retries."],
+]} />
+
+## Exercises
+
+### 1. Spot the database
+
+For each app, say what data it keeps and whether it probably uses a server database, an embedded one, or both: a messaging app, a calculator, a multiplayer game, a web browser, a bank's website.
+
+<details>
+<summary>Show the answer</summary>
+
+- **Messaging app**: both. Messages sync through a server database; the phone keeps a local SQLite copy so old chats open offline.
+- **Calculator**: usually none. It may keep a history, but a small file is enough.
+- **Multiplayer game**: server databases for accounts, items and progress, often an in-memory store for live data; maybe SQLite for local settings and saves.
+- **Web browser**: embedded. History, bookmarks and cookies are SQLite files in your profile folder.
+- **Bank**: server databases, with strict transactions, auditing and replicas in more than one place.
+
+</details>
+
+### 2. What would break?
+
+A friend's to-do app stores tasks in a CSV file on a shared drive, and three people use it at once. List three things that will go wrong, and name the database feature that prevents each.
+
+<details>
+<summary>Show the answer</summary>
+
+1. **Lost updates**: two people save together and one change disappears. Prevented by locking and transactions.
+2. **Corrupt file**: a crash or a full disk during a save leaves a half-written line. Prevented by write-ahead logging and atomic commits.
+3. **Bad values**: someone types a due date of "next Tuesday" into a date column. Prevented by column types and CHECK constraints.
+
+Slow searches, no permissions per user, and no history of changes are fair answers too.
+
+</details>
+
+### 3. Your first five queries
+
+In the playground, write queries that answer: (a) every author from the USA; (b) the titles of all poetry books; (c) how many members there are; (d) the books with more than one copy; (e) the members who live in Dhaka. Guess the column names from the table buttons.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT name FROM authors WHERE country = 'USA';
+SELECT title FROM books WHERE genre = 'Poetry';
+SELECT COUNT(*) FROM members;
+SELECT title, copies FROM books WHERE copies > 1;
+SELECT name FROM members WHERE city = 'Dhaka';
+```
+
+You should get 3 authors, 2 poetry books (Gitanjali and Beowulf), 6 members, 8 books with more than one copy, and 3 members in Dhaka.
+
+</details>
+
+## Build: the data map of an app
+
+Pick an app you use every day. On one page, draw:
+
+1. **The things it stores.** Users, posts, messages, songs, whatever it is. Write the main facts kept about each.
+2. **Where each lives.** On your phone, on a server, or both.
+3. **Who reads and writes it.** The app, other users, the company's reports.
+4. **What must never go wrong.** A lost payment is worse than a lost "like". Mark the data that needs the strongest guarantees.
+
+Keep the page. You'll turn it into tables in **Basics 3** and **Basics 4**.

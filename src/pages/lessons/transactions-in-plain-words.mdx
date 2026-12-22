@@ -1,0 +1,211 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Transactions in plain words"
+track: f
+module: f7
+meta: "about 40 minutes · live playground · 2 challenges · 5-question quiz · 3 exercises"
+lede: "A bank transfer is two changes: money leaves one account and arrives in another. If only the first happens, money vanishes. A transaction groups changes so they all happen or none do, even if the power fails or two people act at once. Learn what atomicity, consistency, isolation and durability mean without the jargon, and try a transfer that fails halfway."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const BANK = `CREATE TABLE accounts (
+  id INTEGER PRIMARY KEY, owner TEXT NOT NULL,
+  balance INTEGER NOT NULL CHECK (balance >= 0)
+);
+INSERT INTO accounts VALUES (1, 'Ayesha', 500), (2, 'Tanvir', 100);`;
+
+## The picture
+
+<Fig name="f7-transfer" wide caption="Left: two separate changes. A crash between them leaves the money gone. Right: the same changes inside a transaction. Until COMMIT, nothing is final; if anything fails, the database rolls back to exactly how things were." />
+
+Three ideas carry this lesson:
+
+1. **A transaction is a group of changes that succeed or fail together.** You start it, make changes, then COMMIT to keep them or ROLLBACK to throw them away.
+2. **The database guarantees four things, known as ACID.** All or nothing; rules always hold; other users don't see your half-done work; committed means saved.
+3. **Every single statement is already a tiny transaction.** You only need an explicit one when several statements must hang together.
+
+## The problem
+
+Ayesha sends Tanvir 200. In SQL that's two statements:
+
+```sql
+UPDATE accounts SET balance = balance - 200 WHERE owner = 'Ayesha';
+UPDATE accounts SET balance = balance + 200 WHERE owner = 'Tanvir';
+```
+
+Things that can go wrong between the two lines:
+
+- The server crashes or loses power.
+- The second statement fails: Tanvir's account was closed, or a rule rejects it.
+- Someone else reads the balances after line one and sees 200 missing.
+- Two transfers from Ayesha run at the same moment, and both think she has 500.
+
+## The fix: a transaction
+
+```sql
+BEGIN;
+UPDATE accounts SET balance = balance - 200 WHERE owner = 'Ayesha';
+UPDATE accounts SET balance = balance + 200 WHERE owner = 'Tanvir';
+COMMIT;
+```
+
+Between `BEGIN` and `COMMIT` the changes are provisional. If anything goes wrong you run `ROLLBACK` (or the database does it for you after a crash), and it's as if the transaction never started.
+
+| Command | MySQL | PostgreSQL | Meaning |
+|---|---|---|---|
+| Start | `START TRANSACTION;` or `BEGIN;` | `BEGIN;` | Group what follows |
+| Keep | `COMMIT;` | `COMMIT;` | Make every change permanent |
+| Undo | `ROLLBACK;` | `ROLLBACK;` | Throw every change away |
+
+## ACID without the jargon
+
+| Letter | Name | In plain words | How the database does it |
+|---|---|---|---|
+| **A** | Atomicity | All of it happens, or none of it. | It logs every change so it can undo the lot. |
+| **C** | Consistency | Your rules hold before and after. | Constraints (NOT NULL, CHECK, foreign keys) are checked; a breach fails the transaction. |
+| **I** | Isolation | Others don't see your half-finished work, and you don't trip over theirs. | Locks or row versions (MVCC). |
+| **D** | Durability | Once it says "committed", it survives a crash. | The log is flushed to disk before COMMIT returns. |
+
+"Consistency" here means *your* rules, the ones you declared. The database can't know that money shouldn't appear from nowhere unless a rule or the transaction's design says so.
+
+### Isolation needs a closer look
+
+Isolation is a dial, not a switch. Perfect isolation (as if transactions ran one at a time) is slow, so databases offer **isolation levels** that allow some surprises in exchange for speed. The classic surprise is the **lost update**:
+
+```text
+time  Transfer A                     Transfer B
+1     reads Ayesha: 500
+2                                    reads Ayesha: 500
+3     writes 500 - 200 = 300
+4                                    writes 500 - 100 = 400   ← A's change is lost
+```
+
+Writing `SET balance = balance - 200` (letting the database do the arithmetic) avoids this particular trap, because the database locks the row while it updates it. **SQL 12** covers isolation levels, and **Core 10** and **Core 11** show how they work inside.
+
+### Durability: what "saved" really means
+
+When `COMMIT` returns, the database has written a record of the change to its **log** on disk and asked the operating system to make sure it's really there (`fsync`). The data files themselves may be updated later. After a crash, the database replays the log. **Core 9** builds this.
+
+## Autocommit
+
+Outside an explicit transaction, MySQL, PostgreSQL and SQLite run each statement in its own transaction and commit it straight away. That's **autocommit**. One statement is always atomic: an `UPDATE` that touches a million rows either changes them all or none.
+
+Many libraries and tools turn autocommit off for you, or start a transaction automatically. Know which mode your tool is in: changes in an open, uncommitted transaction disappear when the connection closes.
+
+<Callout kind="warn" title="Keep transactions short">
+An open transaction can hold locks that make other users wait. Never wait for a person (a form, a confirmation) in the middle of a transaction. Gather everything first, then BEGIN, change, COMMIT.
+</Callout>
+
+## Try it: a transfer that fails halfway
+
+The playground has an `accounts` table with a rule: `CHECK (balance >= 0)`. Run it as it is: Ayesha tries to send 600, which she doesn't have. Tanvir's +600 goes through, then Ayesha's −600 breaks the rule and fails, so `COMMIT` never runs. Now replace everything in the box with `ROLLBACK; SELECT * FROM accounts;` and run it: both balances are exactly as they started. That's the transaction doing its job.
+
+<Sql title="A transfer that can't go through" setup={BANK} sql={`BEGIN;
+UPDATE accounts SET balance = balance + 600 WHERE owner = 'Tanvir';
+UPDATE accounts SET balance = balance - 600 WHERE owner = 'Ayesha';
+COMMIT;`} errorok />
+
+Now click **Reset data** and try these, one at a time:
+
+```sql
+-- 1. A good transfer
+BEGIN;
+UPDATE accounts SET balance = balance - 200 WHERE owner = 'Ayesha';
+UPDATE accounts SET balance = balance + 200 WHERE owner = 'Tanvir';
+COMMIT;
+SELECT * FROM accounts;
+
+-- 2. Change your mind
+BEGIN;
+UPDATE accounts SET balance = 0;
+SELECT * FROM accounts;     -- inside the transaction: everything is 0
+ROLLBACK;
+SELECT * FROM accounts;     -- back as it was
+```
+
+<Callout kind="note" title="A detail of the playground">
+After the failed transfer above, the transaction is still open: SQLite rolls back only the failed statement, and the playground stopped at the error. Tanvir's +600 is still pending. Run <code>ROLLBACK;</code> (or Reset data) before trying more. MySQL behaves the same way; PostgreSQL refuses every statement after an error until you roll back. Either way, the application must notice the error and roll back, and that's what database libraries do for you.
+</Callout>
+
+## Challenges
+
+<SqlCh setup={BANK} ask="Move 150 from Ayesha to Tanvir inside one transaction. The check shows both balances." sol={`BEGIN;
+UPDATE accounts SET balance = balance - 150 WHERE id = 1;
+UPDATE accounts SET balance = balance + 150 WHERE id = 2;
+COMMIT;`} check={`SELECT owner, balance FROM accounts ORDER BY id;`} start={`BEGIN;
+-- your two updates
+COMMIT;`} />
+
+<SqlCh setup={BANK} ask="Start a transaction, set every balance to 0, then undo it so the balances are unchanged. The check shows the balances." sol={`BEGIN;
+UPDATE accounts SET balance = 0;
+ROLLBACK;`} check={`SELECT owner, balance FROM accounts ORDER BY id;`} start={`BEGIN;
+UPDATE accounts SET balance = 0;
+COMMIT;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What does atomicity guarantee?", ["Transactions run fast", "All the changes in a transaction happen, or none do", "Only one user at a time", "Data is encrypted"], 1, "Atomic means indivisible: the database will never leave half a transaction behind, even after a crash."],
+  ["A transaction runs BEGIN; UPDATE …; and then the app crashes before COMMIT. What happens to the UPDATE?", ["It's kept", "It's rolled back", "It's half kept", "It's committed when the app restarts"], 1, "Uncommitted changes are never made permanent. When the connection drops, the database rolls them back."],
+  ["Which letter of ACID is about other users not seeing your half-done work?", ["Atomicity", "Consistency", "Isolation", "Durability"], 2, "Isolation controls what concurrent transactions can see of each other."],
+  ["When COMMIT returns successfully, what has the database guaranteed?", ["The data files are updated", "The change will survive a crash, because it's in the log on disk", "Every user has seen the change", "A backup was made"], 1, "Durability comes from the write-ahead log being flushed to disk before COMMIT returns. The data pages can be written later."],
+  ["You run a single UPDATE that changes 10,000 rows, with autocommit on, and it fails on row 9,000. How many rows are changed?", ["9,000", "8,999", "0", "10,000"], 2, "One statement is its own transaction. It's atomic, so a failure part-way undoes all of it."],
+]} />
+
+## Exercises
+
+### 1. Which of these need a transaction?
+
+(a) Adding one new member. (b) Recording a loan and decreasing the book's available copies. (c) Reading a member's name. (d) Moving a student from one class to another, which deletes one enrolment row and inserts another.
+
+<details>
+<summary>Show the answer</summary>
+
+(a) No: one INSERT is already atomic. (b) Yes: two changes that must agree. (c) No, though a report that reads several tables might want a transaction so it sees one consistent moment. (d) Yes: without it a crash could leave the student in no class, or in both.
+
+</details>
+
+### 2. Find the lost update
+
+Two librarians each run this app code at the same time for the last copy of a book. What can go wrong, and how do you fix it?
+
+```text
+copies = SELECT copies FROM books WHERE id = 7
+if copies > 0:
+    UPDATE books SET copies = <copies - 1> WHERE id = 7
+    INSERT INTO loans ...
+```
+
+<details>
+<summary>Show the answer</summary>
+
+Both read `copies = 1`, both see it's above 0, both write 0 and both insert a loan: one copy lent twice. Fixes: do the check and change in one statement, `UPDATE books SET copies = copies - 1 WHERE id = 7 AND copies > 0`, and check that one row changed before inserting the loan, all inside one transaction. Or lock the row while reading with `SELECT … FOR UPDATE` (**SQL 12**).
+
+</details>
+
+### 3. Act it out
+
+In the playground, write a transaction that records a new loan (insert into `loans`) and a matching log line, but make the second statement fail on purpose (for example, use a book id that doesn't exist). Show that neither change remains after you roll back.
+
+<details>
+<summary>Show the answer</summary>
+
+Using the main library playground (from **Basics 3**, which has foreign keys switched on):
+
+```sql
+BEGIN;
+INSERT INTO loans (id, book_id, member_id, loaned) VALUES (100, 1, 6, '2026-12-22');
+INSERT INTO loans (id, book_id, member_id, loaned) VALUES (101, 999, 6, '2026-12-22');  -- fails
+ROLLBACK;
+SELECT COUNT(*) FROM loans;   -- still 15
+```
+
+</details>
+
+## Build: a transfer, with and without
+
+On your own MySQL or PostgreSQL (from **Basics 6**), create the `accounts` table. Open **two** terminal windows connected to the same database. In the first, `BEGIN` and take 200 from Ayesha, but don't commit. In the second, read the balances. What do you see? Commit in the first window and read again. Then repeat with `ROLLBACK`. Write down what each window saw at each step: you've just watched isolation and atomicity at work.

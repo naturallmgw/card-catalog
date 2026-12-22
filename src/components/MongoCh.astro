@@ -1,0 +1,6 @@
+---
+// An auto-checked MongoDB challenge. The value of the learner's last statement is compared with sol's.
+// check = code run after both (for insert/update/delete challenges); ordered = order matters.
+const { ask, sol, start = '', ordered = false, check, setup } = Astro.props;
+---
+<div class="mongoch" data-ask={ask} data-sol={sol} data-start={start} data-ordered={ordered ? '1' : undefined} data-check={check} data-setup={setup}></div>

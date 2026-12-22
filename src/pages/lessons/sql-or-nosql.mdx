@@ -1,0 +1,160 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "SQL or NoSQL?"
+track: f
+module: f8
+meta: "about 40 minutes · live SQL and MongoDB playgrounds · 5-question quiz · 3 exercises"
+lede: "'NoSQL' covers every database that isn't relational: documents, key-value, wide-column, graph. The choice between them and SQL is less dramatic than its reputation. Compare schema up front with schema in the data, joins with embedding, scaling up with scaling out, and strict with relaxed consistency; learn why most apps start relational; and leave with a checklist you can use on a real project."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import Mongo from '../../components/Mongo.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="f8-choose" wide caption="The same order, two ways. Relational splits it into tables and joins them back when asked; a document keeps it together. Both kinds of database can grow by buying a bigger server (scaling up) or by spreading data over many servers (scaling out); they make different trade-offs on the way." />
+
+Three ideas carry this lesson:
+
+1. **The real choice is about data shape and access patterns**, not about SQL as a language. Several "NoSQL" databases now speak SQL-like languages, and relational databases store JSON.
+2. **Relational optimises for questions you haven't thought of yet; document and key-value stores optimise for the questions you have.**
+3. **Start with the simplest thing that fits.** For most apps that's one relational database. Add others when a measured need appears.
+
+## Four trade-offs
+
+### 1. Schema up front, or schema in the data
+
+A relational table has a declared schema: columns, types and rules. Every row must fit. A MongoDB collection accepts any document by default; the shape lives in your code (or in an optional validator).
+
+| | Schema up front (SQL) | Schema in the data (documents) |
+|---|---|---|
+| Bad data | Refused at the door | Accepted unless you add validation |
+| Changing shape | `ALTER TABLE`, often quick, sometimes a careful migration | Just write the new shape; old documents keep the old one |
+| Reading old data | Always the current shape | Your code must handle every shape ever written |
+
+"Schemaless" really means "the schema is enforced somewhere else". It's flexible early and needs discipline later.
+
+### 2. Joins, or embedding
+
+Relational data is split into tables and joined back together at query time. Documents embed related data so one read returns everything.
+
+- Embedding is ideal when the parts are always read together and belong to one parent: an order and its lines.
+- Embedding hurts when the embedded data is shared (an author embedded in many books must be updated in all of them) or grows without limit (every comment ever on a post).
+
+MongoDB has `$lookup` for joins, and PostgreSQL stores documents in `jsonb`. The difference is which style each makes easy.
+
+### 3. Scaling up, or scaling out
+
+- **Scaling up** (vertical): a bigger server with more memory and faster disks. Simple, and it goes further than people expect: one modern server handles tens of thousands of queries a second.
+- **Scaling out** (horizontal): spread data over many servers (**sharding**). MongoDB, Cassandra and DynamoDB were designed for this from the start. MySQL and PostgreSQL can do it with tools such as Vitess and Citus, or distributed SQL databases such as CockroachDB.
+
+Every kind of database scales up, and every kind adds **replicas** for reading and for safety. Scaling out writes is where the designs really differ.
+
+### 4. Strict or relaxed consistency
+
+Relational databases default to strong guarantees: transactions across any rows. Many distributed NoSQL systems relax this for speed and availability, offering **eventual consistency** (replicas catch up after a moment) unless you ask for more. Modern MongoDB supports multi-document transactions, and many systems let you choose per query.
+
+## Myths to ignore
+
+| Myth | Reality |
+|---|---|
+| "SQL doesn't scale" | Most apps never outgrow one well-tuned relational server. Large sites run on sharded MySQL and PostgreSQL. |
+| "NoSQL has no schema" | The schema moves into your code. Someone still has to manage it. |
+| "MongoDB can't do transactions" | It has had multi-document ACID transactions since 4.0 (2018). |
+| "Joins are slow" | Joins on indexed keys are fast. Badly designed or unindexed joins are slow. |
+| "You must pick one database forever" | Most real systems use two or three, each for what it's good at. |
+
+## Why most apps start relational
+
+- You rarely know every question in advance. SQL answers new ones without redesigning anything.
+- Business data is full of relationships: customers, orders, products, payments.
+- Constraints and transactions catch bugs before they become corrupt data.
+- The skills, tools and hosting are everywhere.
+
+Choose a document database first when your data really is document-shaped and read whole (content, catalogues with very varied attributes, event payloads), when the team knows it well, or when you need built-in sharding from day one.
+
+## Try it: the same question both ways
+
+"Which members from Dhaka borrowed science fiction?" In SQL, three tables are joined:
+
+<Sql title="Relational" sql={`SELECT DISTINCT m.name
+FROM loans l
+JOIN members m ON m.id = l.member_id
+JOIN books b   ON b.id = l.book_id
+WHERE m.city = 'Dhaka' AND b.genre = 'Science fiction';`} />
+
+In MongoDB, each loan already carries the member's city and the book's genre, so it's one filter:
+
+<Mongo title="Document" code={`db.loans.distinct("member.name", {
+  "member.city": "Dhaka",
+  "book.genre": "Science fiction"
+})`} />
+
+Same answer. Now imagine Nusrat moves to Sylhet. In SQL you change one row of `members`. In the document design, every loan carrying her city must change too, or you decide the city on a loan means "where she lived then". That decision is what embedding asks of you.
+
+## A decision checklist
+
+Answer these for your project:
+
+1. **What are the five most frequent reads and writes?** If each touches one self-contained object, documents fit well. If they cut across many kinds of thing, relational fits.
+2. **How much do relationships matter?** Many-to-many everywhere suggests relational (or a graph for deep traversal).
+3. **How strict must the data be?** Money, stock, bookings: you want constraints and transactions.
+4. **How varied is the shape?** Products with wildly different attributes may suit documents, or a relational table with a JSON column.
+5. **How big, really?** Estimate rows and writes per second for three years. Most estimates fit on one server.
+6. **What does the team already know?** A database you understand beats a better one you don't.
+7. **What will you run it on?** Managed services remove most of the operations work for both kinds.
+
+<Callout kind="tip" title="A sensible default">
+Start with PostgreSQL or MySQL. Use a JSON column for the truly variable bits. Add Redis when you need a cache or live counters, and a search engine when users need search. Reach for MongoDB when the data is naturally documents and you'll read them whole.
+</Callout>
+
+## Check yourself
+
+<Quiz q={[
+  ["What does 'schemaless' really mean for a document database?", ["There is no structure at all", "The database doesn't enforce a shape by default, so your code must", "It can't store numbers", "Every document must be identical"], 1, "The data still has a shape; it's just enforced by your application or an optional validator instead of by the table definition."],
+  ["When is embedding related data in a document a poor choice?", ["When the parts are always read together", "When the embedded data is shared by many documents and changes often", "When there are only a few parts", "When the parent owns the parts"], 1, "Shared, changing data has to be updated in every copy. Reference it instead."],
+  ["What is scaling out?", ["Buying a bigger server", "Spreading data and load across many servers", "Adding more indexes", "Moving to the cloud"], 1, "Scaling out (horizontal scaling) adds servers; scaling up (vertical) makes one server bigger."],
+  ["Which statement is true today?", ["MongoDB cannot run multi-document transactions", "PostgreSQL cannot store JSON", "Both MongoDB and PostgreSQL support transactions and JSON documents", "Only NoSQL databases use replicas"], 2, "The line between the families has blurred: MongoDB has transactions, and PostgreSQL has an excellent jsonb type."],
+  ["You're building an online shop with customers, orders, stock and payments. What is the safest starting point?", ["A key-value store", "A relational database", "A graph database", "A time-series database"], 1, "Lots of relationships, strict rules about money and stock, and many kinds of reports: a relational database fits all of it."],
+]} />
+
+## Exercises
+
+### 1. Choose and justify
+
+For each, pick relational or document and give two reasons: (a) a school's timetable and grades; (b) a recipe website where each recipe has different sections; (c) a ticket booking system for concerts; (d) storing raw events from a mobile app for later analysis.
+
+<details>
+<summary>Show the answer</summary>
+
+(a) **Relational**: students, classes, teachers and grades are heavily related, and reports cut across them. (b) **Document** fits well: a recipe is read whole and its shape varies; relational with a JSON column also works. (c) **Relational**: seats must never be sold twice, so you want constraints and transactions. (d) **Document** or a column store: events vary in shape and are written once and read in bulk; a relational table with a JSON column is also fine at modest volume.
+
+</details>
+
+### 2. Embedding decision
+
+A blog has posts, each with comments. Some posts get 5 comments, a few get 50,000. Should comments be embedded in the post document?
+
+<details>
+<summary>Show the answer</summary>
+
+Not all of them. A MongoDB document is limited to 16 MB, and loading 50,000 comments to show a post is wasteful. A common design embeds the latest few comments in the post (for the first page) and stores every comment in its own collection with a `post_id`. That's the *subset* pattern from **MongoDB 5**.
+
+</details>
+
+### 3. Myth check
+
+A colleague says "we need MongoDB because we'll have a million users". What questions would you ask before agreeing?
+
+<details>
+<summary>Show the answer</summary>
+
+How many reads and writes per second at peak, and how big is the data in total? What do the main queries look like: whole objects, or questions across many records? Do we need transactions across several records (payments, stock)? Has anyone measured a relational database with this load? A million users with modest activity fits comfortably in one PostgreSQL or MySQL server; the decision should rest on data shape and access patterns.
+
+</details>
+
+## Build: your decision checklist
+
+Turn the checklist above into a one-page template with space for answers. Fill it in for the app you mapped in **Basics 1**, and write your choice and the two strongest reasons. Revisit it after the MongoDB drawer and **More 9**; see whether your answer changes.

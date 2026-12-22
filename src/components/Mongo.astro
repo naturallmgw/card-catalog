@@ -1,0 +1,6 @@
+---
+// A MongoDB-style shell over the library collections (books, members, loans).
+// setup = shell code run first (e.g. to add a collection).
+const { code = 'db.books.find({ genre: "Poetry" })', title = 'MongoDB playground', setup } = Astro.props;
+---
+<div class="mongopg" data-code={code} data-title={title} data-setup={setup}></div>

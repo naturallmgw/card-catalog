@@ -1,0 +1,201 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "A tour of the data models"
+track: f
+module: f2
+meta: "about 40 minutes · live SQL and MongoDB playgrounds · 5-question quiz · 3 exercises"
+lede: "A data model is the shape a database gives your data: tables, documents, keys and values, graphs, and more. The shape decides which questions are easy and which are painful. Take one small fact, 'Ayesha borrowed Beloved', and see it stored eight different ways, then try the two most common models for yourself."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import Mongo from '../../components/Mongo.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="f2-models" wide caption="The same library, eight shapes. Each model makes some questions cheap: a key-value store answers 'what is loan 1?' instantly, a graph answers 'who borrows like Ayesha?' naturally, a search index answers 'which books mention dreams?' in milliseconds." />
+
+Three ideas carry this lesson:
+
+1. **A data model is a promise about shape.** It decides what a single item looks like and how items connect.
+2. **Every model trades something.** Flexible shapes make reads easy and consistency harder. Strict tables make any question possible but need joins.
+3. **Real systems mix models.** A typical app keeps its core data in a relational database, a cache in Redis, and a search index next to them.
+
+## Relational: tables and keys
+
+Data lives in **tables** of rows and columns. Each row has a **primary key**; rows in other tables point to it with **foreign keys**. A question that spans tables uses a **join**.
+
+```sql
+SELECT m.name, b.title
+FROM loans l
+JOIN members m ON m.id = l.member_id
+JOIN books b   ON b.id = l.book_id;
+```
+
+**Good at:** any question you didn't plan for, strict rules (types, uniqueness, references), transactions across many rows. **Weaker at:** data whose shape changes from item to item, and spreading one table over hundreds of servers. **Examples:** MySQL, PostgreSQL, SQLite, SQL Server, Oracle.
+
+## Document: objects that hold their parts
+
+A **document** is a JSON-like object. Things that belong together are stored together, so a member's recent loans can sit inside the member.
+
+```js
+{ _id: 1, name: "Ayesha Rahman", city: "Dhaka",
+  recent: [ { title: "Moyurakkhi", loaned: ISODate("2026-11-05") },
+            { title: "Nondito Noroke", loaned: ISODate("2026-12-01") } ] }
+```
+
+**Good at:** reading a whole object in one go, shapes that differ between documents, matching the objects in your code. **Weaker at:** questions that cut across documents, and keeping copied data in sync. **Examples:** MongoDB, Firestore, CouchDB.
+
+## Key-value: a giant dictionary
+
+You store a **value** under a **key** and read it back by that key. The database doesn't look inside the value.
+
+```text
+SET session:8f2a "user=1;expires=2026-12-22T10:00"
+GET session:8f2a
+```
+
+**Good at:** very fast reads and writes by key, caches, sessions, counters. **Weaker at:** any question that isn't "give me the value for this key". **Examples:** Redis, Memcached, DynamoDB (which adds more), etcd.
+
+## Wide-column: rows grouped by partition
+
+Rows are grouped by a **partition key** and sorted within it by **clustering columns**. You design a table for each question: "Ayesha's loans, newest first" becomes one partition read.
+
+```sql
+-- Cassandra CQL
+CREATE TABLE loans_by_member (
+  member text, loaned date, title text,
+  PRIMARY KEY ((member), loaned)
+) WITH CLUSTERING ORDER BY (loaned DESC);
+```
+
+**Good at:** huge write volumes spread over many servers, time-ordered data per key. **Weaker at:** joins and questions you didn't design a table for. **Examples:** Cassandra, ScyllaDB, HBase, Bigtable.
+
+## Graph: nodes and relationships
+
+**Nodes** are things, **relationships** connect them, and both carry properties. Following connections is the main operation.
+
+```text
+(:Member {name:'Ayesha'})-[:BORROWED {on:'2026-09-01'}]->(:Book {title:'Beloved'})
+```
+
+**Good at:** many-step connections such as friends of friends, recommendations, fraud rings, routes. **Weaker at:** big aggregates over everything. **Examples:** Neo4j, Amazon Neptune, Memgraph.
+
+## Time-series, search and vector
+
+- **Time-series** databases store measurements with a timestamp: temperatures every second, loans per day. They compress well, roll up old data into hourly or daily summaries, and delete it on a schedule. TimescaleDB and InfluxDB are examples.
+- **Search engines** build an **inverted index**: for each word, the list of documents containing it. They rank results by relevance and tolerate typos. Elasticsearch and OpenSearch are examples.
+- **Vector databases** store lists of numbers (**embeddings**) produced by an AI model, where items with similar meaning end up close together. They answer "find things like this one". pgvector, Qdrant and Pinecone are examples.
+
+## Side by side
+
+| Model | One item is | Connects items by | Typical question it answers well |
+|---|---|---|---|
+| Relational | A row | Foreign keys and joins | "Members who borrowed every book by Tagore" |
+| Document | A JSON document | Embedding, or references | "Show this member's page" |
+| Key-value | A value under a key | Nothing (your code does it) | "What's in session 8f2a?" |
+| Wide-column | A row in a partition | Nothing; design per query | "Last 50 messages in this chat" |
+| Graph | A node or relationship | Relationships | "Readers like me also read…" |
+| Time-series | A measurement at a time | Time and tags | "Average loans per hour this week" |
+| Search | A document in an index | Words | "Books about dreams, best match first" |
+| Vector | An embedding | Distance | "Books similar in meaning to this one" |
+
+<Callout kind="tip" title="Multi-model is normal">
+Many databases now offer more than one model. PostgreSQL has JSON documents (`jsonb`), full-text search and, with pgvector, vectors. MongoDB has search and vector search in Atlas. Start with one database that covers most needs, and add a specialised one only when you hit a real limit.
+</Callout>
+
+## Try it: relational
+
+The library as tables. Run the query, then answer: how many loans does Tanvir have?
+
+<Sql title="Relational: rows and joins" sql={`SELECT m.name, b.title, l.loaned
+FROM loans l
+JOIN members m ON m.id = l.member_id
+JOIN books b   ON b.id = l.book_id
+WHERE m.name = 'Tanvir Hasan';`} />
+
+## Try it: document
+
+The same library as MongoDB documents. Each loan carries a copy of the book's title and the member's name, so no join is needed.
+
+<Mongo title="Document: everything in one place" code={`db.loans.find(
+  { "member.name": "Tanvir Hasan" },
+  { _id: 0, "book.title": 1, loaned: 1 }
+)`} />
+
+Click **db.books** to see that each book also carries its author and a list of tags. In the relational version, tags would need a separate table.
+
+## Check yourself
+
+<Quiz q={[
+  ["You need to show a user's profile page with their settings, addresses and preferences, which differ a lot between users. Which model fits most naturally?", ["Key-value", "Document", "Time-series", "Graph"], 1, "A document keeps the whole profile together and lets each user's shape differ. A relational design would work too, with a few extra tables."],
+  ["Which model would you reach for to answer 'people who bought this also bought…' over many hops?", ["Graph", "Key-value", "Wide-column", "Time-series"], 0, "Graph databases are built to follow relationships for several steps cheaply. You can do it in SQL with recursive queries, but it gets slow and hard to read."],
+  ["What does a key-value store know about the inside of a value?", ["Everything; it indexes every field", "Nothing; it stores and returns it by key", "Only numbers", "Only JSON"], 1, "Pure key-value stores treat the value as opaque bytes. That's why they're fast and why they can't answer questions about what's inside."],
+  ["What is an inverted index?", ["An index sorted backwards", "For each word, the list of documents that contain it", "A B-tree on a reversed key", "A list of deleted rows"], 1, "Search engines map every word to the documents containing it, so a search for 'dream' reads one short list instead of every document."],
+  ["Why do most apps start with a relational database?", ["It's the only free kind", "It answers questions you didn't plan for and enforces rules on the data", "It's always the fastest", "Documents can't be stored on disk"], 1, "Relational databases are flexible about questions and strict about data. That's a safe default when you don't yet know every way the data will be used."],
+]} />
+
+## Exercises
+
+### 1. Match the model
+
+Pick the best-fitting model for each, with one reason: (a) a shopping basket that disappears after an hour; (b) heart-rate readings from a smartwatch every second; (c) a bank's accounts and transfers; (d) "show me songs that sound like this one"; (e) a social network's "people you may know".
+
+<details>
+<summary>Show the answer</summary>
+
+- **(a) Key-value** (e.g. Redis): one read and write by basket id, with an expiry time.
+- **(b) Time-series**: timestamped readings, compressed, rolled up into minute averages, old data dropped.
+- **(c) Relational**: strict rules and multi-row transactions so money never appears or vanishes.
+- **(d) Vector**: an embedding of each song's sound, searched by nearest neighbours.
+- **(e) Graph**: friends of friends is a two-hop walk over relationships.
+
+</details>
+
+### 2. Draw one fact five ways
+
+Take the fact "Rafi borrowed Norwegian Wood on 11 October, not yet returned" and write it as: a row in a `loans` table; a MongoDB document; a key and value; a graph pattern; a time-series point.
+
+<details>
+<summary>Show the answer</summary>
+
+```text
+Relational:  loans(id=7, book_id=12, member_id=4, loaned='2026-10-11', returned=NULL)
+Document:    { _id: 7, book: { id: 12, title: "Norwegian Wood" }, member: { id: 4, name: "Rafi Ahmed" },
+               loaned: ISODate("2026-10-11"), returned: null }
+Key-value:   loan:7  →  "book=12;member=4;loaned=2026-10-11"
+Graph:       (:Member {name:'Rafi Ahmed'})-[:BORROWED {on:'2026-10-11'}]->(:Book {title:'Norwegian Wood'})
+Time-series: loans,member=4,book=12 count=1 2026-10-11T00:00:00Z
+```
+
+Notice how much each one loses or makes awkward. The key-value version can't be searched by member; the time-series point is only useful for counting.
+
+</details>
+
+### 3. Same question, two models
+
+In both playgrounds above, find every book currently out (not returned) with who has it.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT b.title, m.name
+FROM loans l
+JOIN books b ON b.id = l.book_id
+JOIN members m ON m.id = l.member_id
+WHERE l.returned IS NULL;
+```
+
+```js
+db.loans.find({ returned: null }, { _id: 0, "book.title": 1, "member.name": 1 })
+```
+
+Both give 7 loans. The document version needs no join because the names were copied into each loan when it was made.
+
+</details>
+
+## Build: a one-page cheat sheet
+
+Make a single page with one row per model: what one item looks like, two databases that use it, the question it's best at, the question it's worst at, and one app you know that probably uses it. Pin it somewhere you'll see it; **Basics 8** and **More 9** turn it into a decision checklist.

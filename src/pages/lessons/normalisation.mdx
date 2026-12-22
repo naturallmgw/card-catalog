@@ -1,0 +1,200 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Normalisation"
+track: f
+module: f5
+meta: "about 50 minutes · live playground · 2 challenges · 5-question quiz · 3 exercises"
+lede: "Normalisation is the discipline of storing each fact exactly once. It's how you turn a messy spreadsheet into tables that can't contradict themselves. Learn the three anomalies it prevents, walk through first, second and third normal form and Boyce-Codd normal form with real examples, and learn when to break the rules on purpose."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const SHEET = `CREATE TABLE loans_sheet (
+  loaned TEXT, member TEXT, member_city TEXT, book TEXT, author TEXT, author_country TEXT
+);
+INSERT INTO loans_sheet VALUES
+ ('2026-09-01','Ayesha Rahman','Dhaka','One Hundred Years of Solitude','Gabriel García Márquez','Colombia'),
+ ('2026-09-03','Tanvir Hasan','Chattogram','Beloved','Toni Morrison','USA'),
+ ('2026-10-05','Nusrat Jahan','Dhaka','One Hundred Years of Solitude','Gabriel Garcia Marquez','Colombia'),
+ ('2026-11-05','Ayesha Rahman','Dhka','Moyurakkhi','Humayun Ahmed','Bangladesh'),
+ ('2026-11-12','Rafi Ahmed','Sylhet','One Hundred Years of Solitude','Gabriel García Márquez','Columbia'),
+ ('2026-12-01','Ayesha Rahman','Dhaka','Nondito Noroke','Humayun Ahmed','Bangladesh');`;
+
+## The picture
+
+<Fig name="f5-normal" wide caption="Top: one big sheet repeats every member, book and author on each loan, so the copies drift apart ('Dhka', 'Morison'). Bottom: the same data normalised. Each fact lives in one row of one table, and loans point at the rest by key." />
+
+Three ideas carry this lesson:
+
+1. **Redundancy causes anomalies.** If a fact is stored twice, one copy will eventually be changed and the other won't.
+2. **Each normal form removes one kind of redundancy.** In practice, aim for third normal form: every column depends on the key, the whole key, and nothing but the key.
+3. **Denormalising is a deliberate trade.** You may copy data on purpose for speed, but you then own the job of keeping copies in step.
+
+## The three anomalies
+
+Take this sheet, the kind people keep in a spreadsheet before they have a database:
+
+| loaned | member | member_city | book | author | author_country |
+|---|---|---|---|---|---|
+| 2026-09-01 | Ayesha Rahman | Dhaka | One Hundred Years of Solitude | Gabriel García Márquez | Colombia |
+| 2026-11-05 | Ayesha Rahman | Dhka | Moyurakkhi | Humayun Ahmed | Bangladesh |
+| 2026-11-12 | Rafi Ahmed | Sylhet | One Hundred Years of Solitude | Gabriel García Márquez | Columbia |
+
+- **Update anomaly.** Ayesha moves to Khulna. Her city is on every one of her loans, and if you miss one, the data now says two things. (It already has: "Dhka".)
+- **Insert anomaly.** The library buys a new book. There's nowhere to record it until someone borrows it, because every row is a loan.
+- **Delete anomaly.** Delete the only loan of a Humayun Ahmed book and you forget Humayun Ahmed exists.
+
+All three have one cause: **facts about different things are mixed into one row**. The fix is to split the table so each row is about one thing.
+
+## Functional dependencies
+
+The tool for spotting this is a **functional dependency**: column B depends on A (written A → B) if knowing A tells you B.
+
+- `member → member_city`: each member has one city.
+- `book → author`, and `author → author_country`.
+- `(loaned, member, book) → everything`: that's the key of the sheet.
+
+Normal forms are rules about which dependencies are allowed in a table.
+
+## First normal form (1NF): one value per cell
+
+A table is in 1NF when every cell holds a single value and there are no repeating groups.
+
+```text
+member         | books_borrowed
+Ayesha Rahman  | Solitude, Moyurakkhi, Nondito Noroke     ✗ a list in one cell
+```
+
+Fix it by giving each value its own row (or its own child table). The sheet above is already in 1NF: one loan per row, one value per cell.
+
+## Second normal form (2NF): depend on the whole key
+
+2NF matters when the key has more than one column. A table is in 2NF if it's in 1NF and **no column depends on only part of the key**.
+
+In `enrolments(student_id, course_id, grade, course_title)`, the key is `(student_id, course_id)`, but `course_title` depends only on `course_id`. Every student in a course repeats its title. Move it out:
+
+```text
+enrolments(student_id, course_id, grade)     courses(course_id, course_title)
+```
+
+## Third normal form (3NF): depend on nothing but the key
+
+A table is in 3NF if it's in 2NF and **no non-key column depends on another non-key column**.
+
+In `books(id, title, author, author_country)`, `author_country` depends on `author`, not on the book. That's a *transitive* dependency: `id → author → author_country`. Move authors into their own table and keep only `author_id` on books.
+
+The classic summary of 1NF to 3NF: every non-key column depends on **the key, the whole key, and nothing but the key**.
+
+## Boyce-Codd normal form (BCNF)
+
+BCNF tightens 3NF: for every dependency A → B in the table, A must be a key (or contain one). The difference only shows up when a table has several overlapping candidate keys.
+
+Example: `tutoring(student, subject, tutor)`. Each tutor teaches one subject (`tutor → subject`), and a student has one tutor per subject (`(student, subject) → tutor`). It's in 3NF, but `tutor` isn't a key, so if a tutor switches subject you must update many rows. BCNF splits it into `tutors(tutor, subject)` and `tutoring(student, tutor)`.
+
+Higher forms (4NF, 5NF) deal with independent many-to-many facts in one table. If you always give each many-to-many relationship its own junction table, you'll rarely meet them.
+
+## Denormalising on purpose
+
+Normalised tables are correct, but reading them needs joins. Sometimes you copy data deliberately:
+
+- **Reporting tables** that flatten many joins into one wide table, rebuilt every night.
+- **Cached totals**, such as a `loan_count` on members, kept up to date by a trigger.
+- **Snapshots of history**: an order line copies the price at the time of sale, because the product's price will change later. That isn't redundancy; it's a different fact.
+- **Document databases**, which embed copies on purpose (MongoDB's *extended reference* pattern).
+
+<Callout kind="warn" title="Normalise first, then measure">
+Start normalised. Denormalise a specific thing only when you've measured a real problem, and write down who keeps the copies in step: a trigger, the app, or a nightly job.
+</Callout>
+
+## Try it: normalise a sheet
+
+The playground holds `loans_sheet`, a spreadsheet pasted into a table. Run the first query to see the drift, then the rest builds normalised tables from it with `INSERT … SELECT DISTINCT`.
+
+<Sql title="From a sheet to tables" setup={SHEET} sql={`-- 1. The same author, spelled differently
+SELECT DISTINCT author, author_country FROM loans_sheet ORDER BY author;
+
+-- 2. Build an authors table, one row per author (after you'd fix the spellings)
+CREATE TABLE n_authors (id INTEGER PRIMARY KEY, name TEXT, country TEXT);
+INSERT INTO n_authors (name, country)
+  SELECT DISTINCT author, author_country FROM loans_sheet;
+SELECT * FROM n_authors;`} />
+
+Notice the result has five "authors" for three real people. (Put `UNIQUE` after `name TEXT` and the insert fails instead, because García Márquez now appears with two countries. A constraint catching dirty data is exactly what you want.) Before normalising real data you clean it: fix "Garcia Marquez" and "Columbia" with `UPDATE`, then build the tables. Try adding these before step 2:
+
+```sql
+UPDATE loans_sheet SET author = 'Gabriel García Márquez', author_country = 'Colombia'
+WHERE author LIKE 'Gabriel Garc%';
+UPDATE loans_sheet SET member_city = 'Dhaka' WHERE member_city = 'Dhka';
+```
+
+## Challenges
+
+<SqlCh setup={SHEET} ask="Find each member who appears with more than one city in loans_sheet. Return the member name only." sol={`SELECT member FROM loans_sheet GROUP BY member HAVING COUNT(DISTINCT member_city) > 1;`} start={`SELECT member, member_city FROM loans_sheet;`} />
+
+<SqlCh setup={SHEET} ask="Clean the sheet: make every spelling of García Márquez read 'Gabriel García Márquez' with country 'Colombia'. Then the check lists the distinct authors and countries." sol={`UPDATE loans_sheet SET author = 'Gabriel García Márquez', author_country = 'Colombia' WHERE author LIKE 'Gabriel Garc%';`} check={`SELECT DISTINCT author, author_country FROM loans_sheet ORDER BY author;`} start={`UPDATE loans_sheet SET ...
+WHERE ...;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["A members table stores each member's city, and so does every row of loans. A member moves. What is the risk?", ["An insert anomaly", "An update anomaly: some copies change and some don't", "A delete anomaly", "None"], 1, "The same fact is stored in many places, so a change has to reach all of them. Miss one and the data contradicts itself."],
+  ["Which table breaks first normal form?", ["orders(id, customer_id)", "people(id, phone_numbers = '0171…, 0181…')", "books(id, title, author_id)", "tags(book_id, tag)"], 1, "A cell holding a list breaks 1NF. Give each phone number its own row in a child table."],
+  ["enrolments(student_id, course_id, grade, course_title) with key (student_id, course_id). Which normal form does it break?", ["1NF", "2NF", "3NF only", "None"], 1, "course_title depends on only part of the key (course_id). That's a partial dependency, which 2NF forbids."],
+  ["books(id, title, author_name, author_country). Which normal form does it break, and why?", ["1NF: two names in one row", "2NF: partial key dependency", "3NF: author_country depends on author_name, not on the book", "BCNF only"], 2, "id → author_name → author_country is a transitive dependency. Move authors into their own table."],
+  ["An order line copies the product's price at the time of sale. Is that bad denormalisation?", ["Yes, always", "No: the price paid is a different fact from today's price", "Only in MySQL", "Only if prices never change"], 1, "The price you charged on 3 March is a historical fact of its own. Copying it is correct modelling, not redundancy."],
+]} />
+
+## Exercises
+
+### 1. Name the anomaly
+
+For a single table `courses_taught(teacher, teacher_email, course, room)`, give one example each of an update, an insert and a delete anomaly.
+
+<details>
+<summary>Show the answer</summary>
+
+- **Update**: a teacher changes email; every course row must change, and missing one leaves two emails.
+- **Insert**: a new teacher with no course yet can't be added without a fake course.
+- **Delete**: removing the only course a teacher takes deletes their email from the database.
+
+</details>
+
+### 2. Normalise to 3NF
+
+`invoice_lines(invoice_no, invoice_date, customer_id, customer_name, product_code, product_name, unit_price, qty)` with key `(invoice_no, product_code)`. List the dependencies and the 3NF tables.
+
+<details>
+<summary>Show the answer</summary>
+
+Dependencies: `invoice_no → invoice_date, customer_id`; `customer_id → customer_name`; `product_code → product_name, unit_price` (today's price); `(invoice_no, product_code) → qty`, and the price actually charged.
+
+Tables:
+
+```text
+customers(customer_id PK, customer_name)
+invoices(invoice_no PK, invoice_date, customer_id FK)
+products(product_code PK, product_name, unit_price)
+invoice_lines(invoice_no FK, product_code FK, qty, price_charged, PRIMARY KEY (invoice_no, product_code))
+```
+
+Keeping `price_charged` on the line is deliberate: it's the historical price.
+
+</details>
+
+### 3. Spot BCNF
+
+`room_bookings(room, time_slot, course, lecturer)` where each course has one lecturer, and a room holds one course per time slot. Is it in BCNF?
+
+<details>
+<summary>Show the answer</summary>
+
+Keys: `(room, time_slot)`. Dependency `course → lecturer` has a left side that isn't a key, so it isn't even in 3NF: `lecturer` depends on a non-key column. Split into `courses(course PK, lecturer)` and `room_bookings(room, time_slot, course, PRIMARY KEY (room, time_slot))`.
+
+</details>
+
+## Build: normalise a messy spreadsheet
+
+Find a real spreadsheet: a class list, a sports team's results, your own expenses. Write down its functional dependencies, list the anomalies you can already see in it, then design 3NF tables. Load the sheet into the playground with `CREATE TABLE` and `INSERT`, and use `INSERT … SELECT DISTINCT` to fill your new tables. Count the rows before and after.

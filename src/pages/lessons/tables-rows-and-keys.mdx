@@ -1,0 +1,180 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Tables, rows and keys"
+track: f
+module: f3
+meta: "about 40 minutes · live playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Relational databases store everything in tables. Learn what a table really is, why every column has a type, how a primary key gives each row an identity, how foreign keys tie tables together, and what NULL means. NULL looks simple and causes more wrong answers than anything else in SQL, so you'll poke at it until it stops surprising you."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="f3-keys" wide caption="Two tables from the library. <code>authors.id</code> and <code>books.id</code> are <b>primary keys</b>: each row's identity. <code>books.author_id</code> is a <b>foreign key</b>: it holds an author's id. Beowulf's author is unknown, so its <code>author_id</code> is <b>NULL</b>." />
+
+Three ideas carry this lesson:
+
+1. **A table is a set of rows that all have the same columns.** Each column has a name and a type. The order of rows means nothing unless you ask for an order.
+2. **Keys give rows identity and connect tables.** A primary key picks out exactly one row. A foreign key in another table points at it.
+3. **NULL means "unknown" or "not applicable".** It isn't zero, it isn't an empty string, and it isn't equal to anything, not even another NULL.
+
+## Tables, columns and rows
+
+Here is how the `books` table is defined in the library:
+
+```sql
+CREATE TABLE books (
+  id        INTEGER PRIMARY KEY,
+  title     TEXT NOT NULL,
+  author_id INTEGER REFERENCES authors(id),
+  year      INTEGER,
+  genre     TEXT,
+  copies    INTEGER NOT NULL DEFAULT 1
+);
+```
+
+- Each line inside the brackets is a **column**: a name, a **type**, and optional rules such as `NOT NULL`.
+- Each book you add is a **row**: one value for every column.
+- The words "relation", "tuple" and "attribute" in textbooks mean table, row and column.
+
+### Types
+
+A column's type says what may go in it and how it's stored and compared. The common families:
+
+| Kind | MySQL | PostgreSQL | Notes |
+|---|---|---|---|
+| Whole numbers | `INT`, `BIGINT` | `integer`, `bigint` | `BIGINT` for ids that could pass 2 billion |
+| Exact decimals | `DECIMAL(10,2)` | `numeric(10,2)` | Use for money, never floating point |
+| Approximate numbers | `DOUBLE` | `double precision` | Measurements, science |
+| Text | `VARCHAR(200)`, `TEXT` | `text`, `varchar(200)` | PostgreSQL `text` has no length limit and no speed cost |
+| Dates and times | `DATE`, `DATETIME`, `TIMESTAMP` | `date`, `timestamptz` | Store times in UTC |
+| True or false | `BOOLEAN` (really `TINYINT(1)`) | `boolean` | |
+
+Types are a first line of defence. A `DATE` column refuses "next Tuesday"; an `INT` refuses "twelve". (SQLite, used in the playground, is looser: it has type *affinity* rather than strict types unless a table is declared `STRICT`. **More 1** covers it.)
+
+### Rows have no built-in order
+
+A table is a *set*. If you run `SELECT * FROM books` twice, you'll often get the same order, but nothing promises it. Indexes, updates and parallel plans can all change it. If order matters, say `ORDER BY`.
+
+## Primary keys
+
+A **primary key** is a column (or set of columns) whose value is different in every row and never NULL. It's how you refer to one specific row forever.
+
+- **Natural keys** come from the real world: an ISBN, a passport number, an email address.
+- **Surrogate keys** are invented by the database: 1, 2, 3… or a random UUID.
+
+Most designs use surrogate keys, because real-world values change (people change email addresses), get reused, or turn out not to be unique after all. Keep natural identifiers as ordinary columns with a `UNIQUE` rule instead.
+
+```sql
+-- MySQL
+CREATE TABLE members (id INT AUTO_INCREMENT PRIMARY KEY, email VARCHAR(255) UNIQUE, ...);
+-- PostgreSQL
+CREATE TABLE members (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, email text UNIQUE, ...);
+```
+
+A primary key can span several columns: a table of exam results might use `(student_id, exam_id)`, because one student sits each exam once. That's a **composite key**.
+
+## Foreign keys
+
+A **foreign key** says "this column holds a primary key from that table". The database checks it on every insert and update:
+
+```sql
+author_id INTEGER REFERENCES authors(id)
+```
+
+Now a book can't claim author 999 if there's no author 999, and you can't delete an author who still has books (unless you choose a different rule, covered in **SQL 10**). The pointer from a child row (a book) to a parent row (its author) is what joins follow.
+
+<Callout kind="warn" title="Foreign keys are optional, and that's a trap">
+Nothing forces you to declare them. Plenty of apps skip them "for speed" and end up with loans pointing at books that were deleted years ago. Declare them unless you have measured a real reason not to.
+</Callout>
+
+## NULL: the missing value
+
+NULL means "no value here": unknown (we don't know Beowulf's author), or not applicable (a loan that hasn't been returned has no return date).
+
+The tricky part is that **any comparison with NULL gives NULL, not true or false**. SQL uses three-valued logic: true, false and unknown. `WHERE` keeps a row only when the condition is *true*.
+
+| Expression | Result |
+|---|---|
+| `NULL = NULL` | NULL (unknown) |
+| `NULL <> 5` | NULL |
+| `NULL + 1` | NULL |
+| `NULL IS NULL` | true |
+| `COALESCE(NULL, 'none')` | `'none'` |
+
+So `WHERE author_id = NULL` finds nothing. You must write `WHERE author_id IS NULL`. And `WHERE author_id <> 1` skips Beowulf, because "unknown is not 1" is itself unknown.
+
+## Try it
+
+Run each statement and predict the answer first. The last one tries to add a loan for a book that doesn't exist; foreign keys are switched on, so the database refuses.
+
+<Sql title="Keys and NULL" sql={`SELECT title, author_id FROM books WHERE author_id IS NULL;
+SELECT NULL = NULL AS eq, NULL IS NULL AS is_null, COALESCE(NULL, 'none') AS fallback;
+SELECT COUNT(*) AS not_by_author_1 FROM books WHERE author_id <> 1;
+INSERT INTO loans (book_id, member_id, loaned) VALUES (999, 1, '2026-12-22');`} errorok />
+
+The third result is 14, not 15: there are 17 books, 2 by author 1, and Beowulf is left out because its comparison is unknown. Remove the last line and the rest runs cleanly.
+
+## Challenges
+
+<SqlCh ask="List the titles of books whose author is unknown." sol={`SELECT title FROM books WHERE author_id IS NULL;`} start={`SELECT title FROM books WHERE author_id = NULL;`} />
+
+<SqlCh ask="Show the name of the author of book 5 (Gitanjali) using two queries or one: find its author_id, then look that id up in authors. Return just the name." sol={`SELECT name FROM authors WHERE id = (SELECT author_id FROM books WHERE id = 5);`} start={`SELECT author_id FROM books WHERE id = 5;`} />
+
+<SqlCh ask="Count the books that are NOT by author 1, including the one with no known author. (Expect 15.)" sol={`SELECT COUNT(*) FROM books WHERE author_id <> 1 OR author_id IS NULL;`} start={`SELECT COUNT(*) FROM books WHERE author_id <> 1;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Which makes the best primary key for a members table?", ["The member's email address", "The member's full name", "A number the database generates", "The member's city"], 2, "Names repeat and emails change. A surrogate key the database generates never changes and is always unique. Keep the email as a UNIQUE column."],
+  ["What does WHERE returned = NULL return?", ["Every loan not yet returned", "Every loan", "No rows", "An error in every database"], 2, "Comparing with = NULL gives unknown for every row, so WHERE keeps none. Use IS NULL."],
+  ["What does a foreign key do?", ["Makes a column faster to search", "Guarantees that a value matches a primary key in another table", "Encrypts the column", "Allows NULL"], 1, "It's a rule the database checks: the value must exist as a key in the parent table (or be NULL, if the column allows NULL)."],
+  ["You run SELECT * FROM books with no ORDER BY. Which order will the rows be in?", ["By id, always", "Alphabetical", "The order they were inserted, always", "Not guaranteed"], 3, "Tables are sets. You'll often see insertion or id order, but the database may change it at any time. Use ORDER BY when order matters."],
+  ["Which type should hold a price such as 19.99?", ["DOUBLE / double precision", "DECIMAL / numeric", "TEXT", "INT"], 1, "Floating point can't represent 0.1 exactly, so sums of prices drift. DECIMAL stores exact decimal values."],
+]} />
+
+## Exercises
+
+### 1. Choose the keys
+
+For each table, pick a primary key and say whether it is natural or surrogate: `countries` (one row per country); `students`; `enrolments` (which student takes which course in which year); `exchange_rates` (one rate per currency per day).
+
+<details>
+<summary>Show the answer</summary>
+
+- **countries**: the ISO code such as `BD` is a fine natural key; it's short, standard and stable.
+- **students**: a surrogate `id`; names repeat, and student numbers sometimes get reissued.
+- **enrolments**: a composite key `(student_id, course_id, year)`, or a surrogate `id` plus a `UNIQUE` rule on those three columns.
+- **exchange_rates**: a composite natural key `(currency, day)`.
+
+</details>
+
+### 2. NULL predictions
+
+Without running them, predict how many rows each returns from the library, then check in the playground: (a) `SELECT * FROM loans WHERE returned IS NULL`; (b) `SELECT * FROM loans WHERE returned > '2026-10-01'`; (c) `SELECT * FROM loans WHERE NOT (returned > '2026-10-01')`.
+
+<details>
+<summary>Show the answer</summary>
+
+(a) 7. (b) 4: the returned dates after 1 October are 30 Oct, 2 Nov, 20 Nov and 28 Nov. (c) 4, not 11: the 7 unreturned loans give unknown, and NOT unknown is still unknown, so they vanish from both (b) and (c). Together (b) and (c) cover only 8 of 15 rows.
+
+</details>
+
+### 3. Sketch the library
+
+On paper, write the four library tables with every column, its type, the primary key, and each foreign key with an arrow to the table it points at. Then add a `copies` table so the library can tell its two copies of Beloved apart. Which tables change?
+
+<details>
+<summary>Show the answer</summary>
+
+Add `copies(id PK, book_id FK → books.id, barcode UNIQUE, condition)`. Then `loans.book_id` should become `loans.copy_id FK → copies.id`, because a member borrows a particular copy, not the abstract book. `books.copies` (the count) can then be dropped, since it can be counted from the `copies` table instead of being stored twice.
+
+</details>
+
+## Build: the library on paper
+
+Using your data map from **Basics 1**, or the library, draw each table as a box: name, columns with types, primary key underlined, foreign keys as arrows. Mark every column that may be NULL and write one sentence on what NULL would mean there. **Basics 4** turns this into a full entity-relationship diagram.

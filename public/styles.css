@@ -203,13 +203,15 @@ code, kbd, pre, .mono { font-family: 'Fira Code', ui-monospace, monospace; }
 
 /* index card = module */
 .mod { --tc: var(--rule); position: relative; background: var(--paper); border-radius: 5px; padding: 14px 16px 38px; box-shadow: var(--shadow); margin-top: 12px; display: flex; flex-direction: column; scroll-margin-top: 90px; transition: transform .2s, box-shadow .2s;
-  background-image: linear-gradient(transparent 62px, var(--rule) 62px, var(--rule) 64px, transparent 64px), repeating-linear-gradient(transparent 0 25px, var(--line) 25px 26px); background-position: 0 0, 0 66px; background-repeat: no-repeat; background-size: 100% 100%, 100% calc(100% - 80px); }
+  }
+.mod .hd { border-bottom: 2px solid var(--rule); margin: 0 -16px; padding: 0 16px 8px; min-height: 50px; }
+.mod .ruled { flex: 1; display: flex; flex-direction: column; margin: 0 -16px; padding: 0 16px; background-image: repeating-linear-gradient(transparent 0 25px, var(--line) 25px 26px); background-position: 0 2px; }
 .mod:hover { transform: translateY(-3px) rotate(-.4deg); box-shadow: var(--shadow2); }
 .mod .tab { position: absolute; top: -12px; right: 16px; height: 16px; padding: 3px 10px 0; border-radius: 5px 5px 0 0; font: 700 10.5px/1 'Courier Prime', monospace; letter-spacing: .12em; text-transform: uppercase; color: #fff; background: var(--lvc); }
 .mod[data-lv=b] { --lvc: var(--lv-b); } .mod[data-lv=i] { --lvc: var(--lv-i); } .mod[data-lv=a] { --lvc: var(--lv-a); } .mod[data-lv=x] { --lvc: var(--lv-x); }
 [data-theme=dark] .mod .tab { color: #1b120c; }
 .mod .cn { font: 700 13px/1 'Courier Prime', monospace; letter-spacing: .08em; color: var(--tc); text-transform: uppercase; }
-.mod h3 { font-size: 20px; margin: 6px 0 0; min-height: 34px; display: flex; align-items: flex-start; }
+.mod h3 { font-size: 20px; line-height: 1.2; margin: 6px 0 0; text-wrap: balance; }
 .mod .tp { margin: 14px 0 0; font: 400 13.6px/26px 'Courier Prime', monospace; color: var(--ink2); flex: 1; }
 .mod .bd { margin: 4px 0 0; font: 400 13.6px/26px 'Courier Prime', monospace; }
 .mod .bd b { color: var(--tc); }
@@ -427,3 +429,19 @@ footer.site p { margin: .3em 0; font-size: 15px; }
 .fbrand { font: 700 20px 'Zilla Slab', serif; }
 .fbrand .wt { font: 400 13px 'Courier Prime', monospace; opacity: .7; }
 .prose > .wg.wide, .prose > .btree { width: min(1140px, calc(100vw - 40px)); max-width: none; }
+
+/* ---------- full lessons: figures, callouts, exercises ---------- */
+.fig { margin: 1.6em 0 2em; padding: 18px; background: var(--paper); border-radius: 5px; box-shadow: var(--shadow); border-top: 4px solid var(--tc); }
+.fig .svg svg { display: block; width: 100%; height: auto; color: var(--ink); }
+.fig figcaption { margin-top: 12px; font-size: 15px; color: var(--mute); line-height: 1.5; }
+.fig figcaption b, .fig figcaption code { color: var(--ink); }
+.prose > .fig.wide { width: min(1000px, calc(100vw - 40px)); max-width: none; }
+.callout { margin: 1.5em 0; padding: 14px 18px; background: var(--paper); border-radius: 4px; box-shadow: var(--shadow); border-left: 5px solid var(--tc); }
+.callout .ct { margin: 0 0 6px; font: 700 12.5px/1.2 'Courier Prime', monospace; letter-spacing: .12em; text-transform: uppercase; color: var(--tc); }
+.callout p:last-child, .callout ul:last-child { margin-bottom: 0; }
+.callout.warn { border-left-color: var(--rule); } .callout.warn .ct { color: var(--rule); }
+.callout.tip { border-left-color: var(--stamp); } .callout.tip .ct { color: var(--stamp); }
+.callout.core { border-left-color: var(--brass); } .callout.core .ct { color: var(--brass); }
+.prose .sec-tag { display: inline-block; font: 700 12px/1 'Courier Prime', monospace; letter-spacing: .14em; text-transform: uppercase; color: var(--tc); border: 1.5px solid var(--tc); border-radius: 3px; padding: 5px 7px 3px; margin-right: 4px; vertical-align: middle; transform: translateY(-3px); }
+.prose ol > li, .prose ul > li { margin: .25em 0; }
+.lfoot { flex-wrap: wrap; }

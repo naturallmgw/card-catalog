@@ -1,0 +1,257 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Installing and connecting"
+track: f
+module: f6
+meta: "about 45 minutes · runs on your own computer · 5-question quiz · 3 exercises"
+lede: "The playgrounds on this site run in your browser, but real work happens on real servers. Get MySQL, PostgreSQL and MongoDB running on your own computer with Docker (or a normal install), connect to each from the command line and from a graphical tool, and learn what a connection string is. You'll finish with all three databases answering you."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="f6-setup" wide caption="Three database servers running on your computer, each listening on its own port. Command-line clients (<code>mysql</code>, <code>psql</code>, <code>mongosh</code>) and graphical tools (DBeaver, MongoDB Compass) connect to them through <code>localhost</code>." />
+
+Three ideas carry this lesson:
+
+1. **A database server is just a program that listens on a port.** You can run it natively, in Docker, or in the cloud; clients connect the same way.
+2. **Every connection needs the same five facts**: host, port, user, password and database name. A connection string packs them into one line.
+3. **Containers make it painless.** One file starts all three databases, and deleting it leaves your computer clean.
+
+## Option A: Docker (recommended)
+
+Install **Docker Desktop** (Windows or macOS) or Docker Engine (Linux) from docker.com. Then save this as `compose.yaml` in an empty folder:
+
+```yaml
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: learnpass
+      MYSQL_DATABASE: library
+    ports: ["3306:3306"]
+    volumes: [mysql-data:/var/lib/mysql]
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: learnpass
+      POSTGRES_DB: library
+    ports: ["5432:5432"]
+    volumes: [pg-data:/var/lib/postgresql/data]
+
+  mongo:
+    image: mongo:8
+    ports: ["27017:27017"]
+    volumes: [mongo-data:/data/db]
+
+volumes:
+  mysql-data:
+  pg-data:
+  mongo-data:
+```
+
+Start everything from that folder:
+
+```bash
+docker compose up -d        # start all three in the background
+docker compose ps           # check they're running
+docker compose logs mysql   # read a server's log if something fails
+docker compose down         # stop them (the data stays in the volumes)
+```
+
+- `image` picks the database and version.
+- `ports: ["3306:3306"]` maps the container's port to the same port on your computer.
+- `volumes` keep the data when the container is removed. `docker compose down -v` deletes the data too.
+
+<Callout kind="warn" title="Only for learning">
+The password <code>learnpass</code> and an open root account are fine on your own laptop. Never use them on a server reachable from the internet. **Practice 2** and **Design 3** cover doing it properly.
+</Callout>
+
+## Option B: normal installs
+
+| Database | Windows | macOS | Linux (Debian/Ubuntu) |
+|---|---|---|---|
+| MySQL | MySQL Installer from dev.mysql.com | `brew install mysql` | `sudo apt install mysql-server` |
+| PostgreSQL | EDB installer from postgresql.org | `brew install postgresql@17` or Postgres.app | `sudo apt install postgresql` |
+| MongoDB | MSI from mongodb.com | `brew tap mongodb/brew && brew install mongodb-community` | MongoDB's apt repository |
+
+Native installs start a service that runs whenever your computer is on. That's convenient for daily work; containers are easier to reset.
+
+## Connecting from the command line
+
+Each database ships with a command-line client. Inside Docker you can run it in the container, so you don't even need it installed locally:
+
+```bash
+docker compose exec mysql mysql -u root -p library
+docker compose exec postgres psql -U postgres -d library
+docker compose exec mongo mongosh library
+```
+
+Or with the clients installed on your computer:
+
+```bash
+mysql -h 127.0.0.1 -P 3306 -u root -p library
+psql -h localhost -p 5432 -U postgres -d library
+mongosh "mongodb://localhost:27017/library"
+```
+
+Your first commands in each:
+
+| Task | mysql | psql | mongosh |
+|---|---|---|---|
+| List databases | `SHOW DATABASES;` | `\l` | `show dbs` |
+| Switch database | `USE library;` | `\c library` | `use library` |
+| List tables / collections | `SHOW TABLES;` | `\dt` | `show collections` |
+| Describe a table | `DESCRIBE books;` | `\d books` | `db.books.findOne()` |
+| Server version | `SELECT VERSION();` | `SELECT version();` | `db.version()` |
+| Help | `help` | `\?` | `help` |
+| Quit | `exit` | `\q` | `exit` |
+
+The backslash commands in psql are psql's own, not SQL. SQL statements in mysql and psql end with `;`; if the prompt changes to `->` or `-#`, it's waiting for the semicolon.
+
+## Connection strings
+
+A connection string packs host, port, user, password and database into one line. Apps read it from an environment variable:
+
+```text
+mysql://root:learnpass@localhost:3306/library
+postgresql://postgres:learnpass@localhost:5432/library
+mongodb://localhost:27017/library
+```
+
+The general shape is `scheme://user:password@host:port/database?options`. A special character in the password, such as `@`, must be percent-encoded (`%40`). Keep connection strings out of your code and out of Git: **Practice 1** shows how.
+
+## Graphical tools
+
+- **DBeaver** (free, all platforms) connects to MySQL, PostgreSQL, SQLite and many more. Add a connection, fill in the five facts, and browse tables, edit data and run SQL with autocomplete.
+- **MongoDB Compass** (free, from mongodb.com) browses collections, builds queries and aggregation pipelines visually, and shows index use.
+- **pgAdmin** is the classic PostgreSQL tool; **MySQL Workbench** is MySQL's own, with a visual schema designer.
+- Code editors have extensions too, such as the SQLTools and MongoDB extensions for VS Code.
+
+## Free cloud tiers
+
+You can also skip installing entirely:
+
+| Service | Database | Free tier (at the time of writing) |
+|---|---|---|
+| MongoDB Atlas | MongoDB | One small shared cluster |
+| Neon | PostgreSQL | Small databases that sleep when idle |
+| Supabase | PostgreSQL | A project with a small database |
+| Aiven, TiDB Cloud and others | MySQL-compatible | Small trial or hobby plans |
+
+Free tiers and their limits change often, so check each provider's pricing page. Cloud databases are reached by connection string over the internet, with TLS switched on. **Practice 7** looks at managed databases in depth.
+
+## Load the library into your own databases
+
+The data used across this site is small. Here's MySQL and PostgreSQL's version of the `authors` table to start from; the other tables follow the same pattern, and **SQL 9** builds the whole schema.
+
+```sql
+CREATE TABLE authors (
+  id      INT PRIMARY KEY,
+  name    VARCHAR(100) NOT NULL,
+  country VARCHAR(60),
+  born    INT
+);
+INSERT INTO authors VALUES
+  (1,'Toni Morrison','USA',1931), (2,'Gabriel García Márquez','Colombia',1927),
+  (3,'Rabindranath Tagore','India',1861), (4,'Ursula K. Le Guin','USA',1929);
+SELECT * FROM authors;
+```
+
+The same SQL runs in both. In MongoDB:
+
+```js
+db.authors.insertMany([
+  { _id: 1, name: "Toni Morrison", country: "USA", born: 1931 },
+  { _id: 2, name: "Gabriel García Márquez", country: "Colombia", born: 1927 }
+])
+db.authors.find()
+```
+
+## Meanwhile, in your browser
+
+The playgrounds on this site run SQLite compiled to WebAssembly. These queries ask SQLite about itself, the same kind of first check you'd run after connecting to any server:
+
+<Sql title="Who am I talking to?" sql={`SELECT sqlite_version() AS version;
+SELECT name, type FROM sqlite_master WHERE type = 'table';
+PRAGMA table_info(books);`} />
+
+## When it doesn't connect
+
+| Message | Usual cause | Fix |
+|---|---|---|
+| `Connection refused` | Nothing is listening on that port | Is the server or container running? Right port? |
+| `Access denied` / `password authentication failed` | Wrong user or password | Check the user; in Docker, the password is set only when the volume is first created |
+| `Unknown database` / `does not exist` | Database not created yet | `CREATE DATABASE library;` or set it in the compose file |
+| `port is already allocated` | Another program uses the port | Stop it, or map a different port: `"3307:3306"` |
+| Timeout from the cloud | Your IP isn't on the allow list | Add it in the provider's network settings |
+
+## Check yourself
+
+<Quiz q={[
+  ["Which five facts does every database connection need?", ["Host, port, user, password, database", "URL, cookie, token, table, row", "Name, email, phone, city, password", "CPU, memory, disk, network, OS"], 0, "Whatever the tool, you're giving it the same five facts. A connection string just packs them into one line."],
+  ["You run docker compose down and then up again. What happens to your data?", ["It's lost", "It's kept, because it lives in a named volume", "Only MySQL keeps it", "It's copied to the cloud"], 1, "Named volumes outlive containers. down -v deletes the volumes, and the data with them."],
+  ["In psql, what does \\dt do?", ["Deletes a table", "Lists the tables", "Shows the date and time", "Starts a transaction"], 1, "Backslash commands belong to psql itself. \\dt lists tables, \\d books describes one, \\q quits."],
+  ["Your app's MySQL password contains an @ sign. What must you do in the connection string?", ["Nothing", "Percent-encode it as %40", "Put it in quotes", "Use a different database"], 1, "@ separates the password from the host, so a literal @ in the password must be written %40."],
+  ["You get 'Connection refused' on port 5432. What's the most likely cause?", ["The password is wrong", "The table doesn't exist", "No server is listening on that port", "The query has a syntax error"], 2, "Refused means nothing answered at all. Check that PostgreSQL is running and on that port. A wrong password gives an authentication error instead."],
+]} />
+
+## Exercises
+
+### 1. Three hellos
+
+Start all three databases and, in each, create a `library` database (if not already there), a `greetings` table or collection, insert one row or document, and read it back. Write the exact commands you used.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+-- MySQL and PostgreSQL (identical here)
+CREATE TABLE greetings (id INT PRIMARY KEY, msg VARCHAR(50));
+INSERT INTO greetings VALUES (1, 'hello from SQL');
+SELECT * FROM greetings;
+```
+
+```js
+// mongosh
+use library
+db.greetings.insertOne({ _id: 1, msg: "hello from MongoDB" })
+db.greetings.find()
+```
+
+MongoDB creates the database and collection the first time you write to them; there's no CREATE step.
+
+</details>
+
+### 2. Change the port
+
+Something else on your computer already uses port 5432. Change the compose file so PostgreSQL is reachable on 5433, and write the psql command to connect.
+
+<details>
+<summary>Show the answer</summary>
+
+Change the mapping to `ports: ["5433:5432"]`: the left side is your computer, the right side is inside the container. Then `psql -h localhost -p 5433 -U postgres -d library`. Inside the container, PostgreSQL still listens on 5432.
+
+</details>
+
+### 3. Write the connection strings
+
+Write connection strings for: MySQL user `app` with password `p@ss` on host `db.local`, port 3306, database `shop`; PostgreSQL user `reporter`, password `abc`, host `10.0.0.5`, default port, database `sales`, requiring TLS.
+
+<details>
+<summary>Show the answer</summary>
+
+```text
+mysql://app:p%40ss@db.local:3306/shop
+postgresql://reporter:abc@10.0.0.5:5432/sales?sslmode=require
+```
+
+</details>
+
+## Build: all three running
+
+Get MySQL, PostgreSQL and MongoDB running, connect to each with its command-line client **and** with a graphical tool, and load the `authors` data into each. Take a screenshot of each tool showing the data. Keep the compose file: every later lesson's "try it on a real server" section assumes it.

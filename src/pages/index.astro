@@ -85,10 +85,10 @@ const paths = [
             {t.mods.map(([id, title, lv, topics, build, lesson, after]) => (
               <article class={`mod${lesson ? ' ready' : ''}`} id={`m-${id}`} data-lv={lv}>
                 <span class="tab">{LEVELS[lv][0]}</span>
-                <span class="cn">{label(id)}</span>
-                <h3>{title}</h3>
-                <p class="tp">{topics}.</p>
-                <p class="bd"><b>Build:</b> {build}.</p>
+                <div class="hd"><span class="cn">{label(id)}</span>
+                <h3>{title}</h3></div>
+                <div class="ruled"><p class="tp">{topics}.</p>
+                <p class="bd"><b>Build:</b> {build}.</p></div>
                 {after && <p class="af">Take after <a href={`#m-${after}`}>{label(after)}: {byId[after].title}</a></p>}
                 <div class="ft">
                   {lesson ? <a class="open" href={`${base}lessons/${lesson}/`}>Read the lesson →</a> : <span class="plan">Lesson coming</span>}

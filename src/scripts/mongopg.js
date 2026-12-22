@@ -30,8 +30,32 @@ function show(v, d = 0) {
 }
 
 // ---------- a tiny mongosh: db.<collection>.find / aggregate / insert / update / delete ----------
+// Indexes are only recorded (Mingo has none); explain() works out the plan MongoDB would pick
+// with the equality, sort, range rule, so lessons can show IXSCAN versus COLLSCAN. It is a simulation.
+const IDX = new WeakMap();
+const idxOf = (docs) => { if (!IDX.has(docs)) IDX.set(docs, [{ v: 2, key: { _id: 1 }, name: '_id_' }]); return IDX.get(docs); };
+function plan(docs, filter, sort, nRet) {
+  const fields = Object.keys(filter || {}).filter((k) => !k.startsWith('$'));
+  const sortK = Object.keys(sort || {});
+  let best = null;
+  for (const ix of idxOf(docs)) {
+    const keys = Object.keys(ix.key); let used = 0;
+    for (const k of keys) { if (fields.includes(k)) used++; else break; }
+    const sortOk = sortK.length && keys.slice(used, used + sortK.length).join() === sortK.join();
+    const score = used * 2 + (sortOk ? 1 : 0);
+    if (score > 0 && (!best || score > best.score)) best = { ix, used, sortOk, score };
+  }
+  const total = docs.length;
+  if (!best) return { queryPlanner: { winningPlan: sortK.length ? { stage: 'SORT', inputStage: { stage: 'COLLSCAN' } } : { stage: 'COLLSCAN' } }, executionStats: { nReturned: nRet, totalKeysExamined: 0, totalDocsExamined: total } };
+  const pre = best.used ? Object.fromEntries(Object.keys(best.ix.key).slice(0, best.used).map((k) => [k, filter[k]])) : {};
+  const scanned = best.used ? find(docs, pre).all().length : total;
+  let stage = { stage: 'FETCH', inputStage: { stage: 'IXSCAN', indexName: best.ix.name, keyPattern: best.ix.key } };
+  if (sortK.length && !best.sortOk) stage = { stage: 'SORT', inputStage: stage };
+  return { queryPlanner: { winningPlan: stage }, executionStats: { nReturned: nRet, totalKeysExamined: scanned, totalDocsExamined: scanned } };
+}
 class Cursor {
   constructor(docs, filter, proj) { this.d = docs; this.f = filter || {}; this.p = proj; this.o = {}; }
+  explain() { const n = this.toArray().length; return { note: 'Simulated plan: Mingo has no real indexes', ...plan(this.d, this.f, this.o.sort, n) }; }
   sort(s) { this.o.sort = s; return this; }
   limit(n) { this.o.limit = n; return this; }
   skip(n) { this.o.skip = n; return this; }
@@ -57,14 +81,18 @@ function makeDb(data) {
       aggregate: (pipe) => { if (!Array.isArray(pipe)) throw new Error('aggregate() takes an array of stages: aggregate([ {...}, {...} ])'); return structuredClone(aggregate(docs(), pipe, { collectionResolver: resolver })); },
       insertOne: (d) => { const doc = { _id: nextId(), ...d }; docs().push(doc); return { acknowledged: true, insertedId: doc._id }; },
       insertMany: (arr) => { const ids = arr.map((d) => { const doc = { _id: nextId(), ...d }; docs().push(doc); return doc._id; }); return { acknowledged: true, insertedIds: ids }; },
-      updateOne: (f, u, o = {}) => { const r = updateOne(docs(), f, u); if (!r.matchedCount && o.upsert) { const doc = { _id: nextId(), ...Object.fromEntries(Object.entries(f).filter(([k, v]) => !k.startsWith('$') && (v === null || typeof v !== 'object'))) }; docs().push(doc); updateOne(docs(), { _id: doc._id }, u); return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedId: doc._id }; } return { acknowledged: true, matchedCount: r.matchedCount, modifiedCount: r.modifiedCount }; },
-      updateMany: (f, u) => { const r = updateMany(docs(), f, u); return { acknowledged: true, matchedCount: r.matchedCount, modifiedCount: r.modifiedCount }; },
+      updateOne: (f, u, o = {}) => { const r = updateOne(docs(), f, u, o.arrayFilters ? { arrayFilters: o.arrayFilters } : {}); if (!r.matchedCount && o.upsert) { const doc = { _id: nextId(), ...Object.fromEntries(Object.entries(f).filter(([k, v]) => !k.startsWith('$') && (v === null || typeof v !== 'object'))) }; docs().push(doc); updateOne(docs(), { _id: doc._id }, u); return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedId: doc._id }; } return { acknowledged: true, matchedCount: r.matchedCount, modifiedCount: r.modifiedCount }; },
+      updateMany: (f, u, o = {}) => { const r = updateMany(docs(), f, u, o.arrayFilters ? { arrayFilters: o.arrayFilters } : {}); return { acknowledged: true, matchedCount: r.matchedCount, modifiedCount: r.modifiedCount }; },
       deleteOne: (f) => { const d = one(f); if (!d) return { acknowledged: true, deletedCount: 0 }; data[name] = docs().filter((x) => x !== d); return { acknowledged: true, deletedCount: 1 }; },
       deleteMany: (f) => { const del = new Set(find(docs(), f || {}).all()); const n = del.size; data[name] = docs().filter((x) => !del.has(x)); return { acknowledged: true, deletedCount: n }; },
+      createIndex: (key, o = {}) => { const name = o.name || Object.entries(key).map(([k, v]) => `${k}_${v}`).join('_'); const L = idxOf(docs()); if (!L.some((i) => i.name === name)) L.push({ v: 2, key, name, ...(o.unique ? { unique: true } : {}), ...(o.expireAfterSeconds != null ? { expireAfterSeconds: o.expireAfterSeconds } : {}), ...(o.partialFilterExpression ? { partialFilterExpression: o.partialFilterExpression } : {}) }); return name; },
+      getIndexes: () => structuredClone(idxOf(docs())),
+      dropIndex: (name) => { const L = idxOf(docs()); const i = L.findIndex((x) => x.name === name); if (i <= 0) throw new Error(`index not found with name [${name}]`); L.splice(i, 1); return { nIndexesWas: L.length + 1, ok: 1 }; },
+      drop: () => { delete data[name]; return true; },
       replaceOne: (f, r) => { const d = one(f); if (!d) return { acknowledged: true, matchedCount: 0, modifiedCount: 0 }; const i = docs().indexOf(d); docs()[i] = { _id: d._id, ...r }; return { acknowledged: true, matchedCount: 1, modifiedCount: 1 }; },
     };
   };
-  return new Proxy({ getCollection: coll, getCollectionNames: () => Object.keys(data) }, {
+  return new Proxy({ getCollection: coll, getCollectionNames: () => Object.keys(data), createCollection: (n) => { data[n] ||= []; return { ok: 1 }; } }, {
     get: (t, k) => (k in t ? t[k] : typeof k === 'string' ? coll(k) : undefined),
   });
 }
@@ -118,7 +146,9 @@ $$('.mongopg').forEach((el) => {
 <div class="mg-out" aria-live="polite"></div>`;
   const ta = $('textarea', el), out = $('.mg-out', el);
   ta.value = start;
-  let data = fresh(), db = makeDb(data);
+  const setup = el.dataset.setup;
+  const freshS = () => { const d = fresh(); if (setup) evaluate(makeDb(d), setup); return d; };
+  let data = freshS(), db = makeDb(data);
   const schema = () => { $('.schema', el).innerHTML = Object.keys(data).map((n) => `<button type="button" data-c="${esc(n)}"><b>db.${esc(n)}</b>${data[n].length} documents</button>`).join(''); };
   const go = () => {
     try {
@@ -133,7 +163,7 @@ $$('.mongopg').forEach((el) => {
   schema(); go();
   $('.run', el).onclick = go;
   $('.rq', el).onclick = () => { ta.value = start; ta.focus(); };
-  $('.rd', el).onclick = () => { data = fresh(); db = makeDb(data); schema(); out.innerHTML = '<span class="cnt">Data reset to the original library.</span>'; };
+  $('.rd', el).onclick = () => { data = freshS(); db = makeDb(data); schema(); out.innerHTML = '<span class="cnt">Data reset to the original library.</span>'; };
   $('.schema', el).addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; ta.value = `db.${b.dataset.c}.find()`; go(); });
   editorKeys(ta, go);
 });
@@ -154,6 +184,7 @@ const canon = (v) => {
   return v;
 };
 function compare(got, want, ordered) {
+  if (!Array.isArray(want)) return JSON.stringify(canon(got)) === JSON.stringify(canon(want)) ? null : `Your code gave ${JSON.stringify(canon(got)) ?? 'nothing'}; the answer is different.`;
   if (!Array.isArray(got)) return 'Your code should end with a query that returns documents, such as db.loans.aggregate([...]).';
   if (got.length !== want.length) return `You returned ${got.length} document${got.length === 1 ? '' : 's'}; the answer has ${want.length}.`;
   const A = got.map((d) => JSON.stringify(canon(d))), B = want.map((d) => JSON.stringify(canon(d)));
@@ -164,7 +195,11 @@ function compare(got, want, ordered) {
   return ordered ? 'Right fields, but the values or the order differ from the answer.' : 'Right fields, but some values differ from the answer.';
 }
 $$('.mongoch').forEach((el, n) => {
-  const c = CH[el.dataset.c]; if (!c) return;
+  const d = el.dataset;
+  const c = d.ask ? { ask: d.ask, sol: d.sol, start: d.start || '', ordered: d.ordered === '1', check: d.check, setup: d.setup } : CH[d.c];
+  if (!c) return;
+  const freshC = () => { const x = fresh(); if (c.setup) evaluate(makeDb(x), c.setup); return x; };
+  const result = (code) => { const db = makeDb(freshC()); const r = evaluate(db, code); return c.check ? evaluate(db, c.check).value : r.value; };
   el.classList.add('chal');
   el.innerHTML = `<div class="ch-h"><p>${esc(c.ask)}</p><span class="cn">Challenge ${esc(el.dataset.n || n + 1)}</span><span class="st">SOLVED</span></div>
 <div class="pg-ed"><textarea spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Your query"></textarea></div>
@@ -172,15 +207,15 @@ $$('.mongoch').forEach((el, n) => {
 <p class="verdict" aria-live="polite"></p><div class="mg-out res"></div>`;
   const ta = $('textarea', el), out = $('.res', el), v = $('.verdict', el);
   ta.value = c.start;
-  const want = evaluate(makeDb(fresh()), c.sol).value;
+  const want = result(c.sol);
   const go = () => {
     let r;
-    try { r = evaluate(makeDb(fresh()), ta.value); } catch (e) { out.innerHTML = `<span class="err">${esc(e.message)}</span>`; v.className = 'verdict bad'; v.textContent = 'Fix the error first.'; el.classList.remove('solved'); return; }
+    try { r = { value: result(ta.value) }; } catch (e) { out.innerHTML = `<span class="err">${esc(e.message)}</span>`; v.className = 'verdict bad'; v.textContent = 'Fix the error first.'; el.classList.remove('solved'); return; }
     const val = r.value;
     out.innerHTML = Array.isArray(val) ? `<span class="cnt">${val.length} document${val.length === 1 ? '' : 's'}</span>${show(val)}` : show(val);
     const why = compare(val, want, c.ordered);
     v.className = 'verdict ' + (why ? 'bad' : 'good');
-    v.textContent = why || 'Correct. That matches the answer exactly.';
+    v.textContent = why ? (c.check ? `Checked by running ${c.check} afterwards. ` : '') + why : 'Correct. That matches the answer exactly.';
     el.classList.toggle('solved', !why);
   };
   $('.run', el).onclick = go;
@@ -219,3 +254,4 @@ $$('.pipeviz').forEach((el) => {
   $('.pipe', el).addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) pick(+b.dataset.i); });
   pick(0);
 });
+export { evaluate, makeDb, fresh, compare };

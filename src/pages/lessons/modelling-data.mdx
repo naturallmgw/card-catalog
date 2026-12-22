@@ -1,0 +1,174 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Modelling data"
+track: f
+module: f4
+meta: "about 45 minutes · live playground · 2 challenges · 5-question quiz · 3 exercises"
+lede: "Before you write a single CREATE TABLE, you decide what things your app is about, what you need to know about each, and how they relate. That's data modelling. Learn entities and attributes, the three kinds of relationship, how a junction table turns many-to-many into something tables can hold, and how to read and draw an entity-relationship diagram."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const TAGS = `CREATE TABLE book_tags (
+  book_id INTEGER NOT NULL REFERENCES books(id),
+  tag     TEXT NOT NULL,
+  PRIMARY KEY (book_id, tag)
+);
+INSERT INTO book_tags VALUES (1,'classic'),(1,'prize-winner'),(3,'classic'),(3,'magic-realism'),(5,'poetry'),(5,'classic'),
+ (7,'magic'),(7,'young-adult'),(9,'politics'),(10,'classic'),(11,'magic-realism'),(15,'classic'),(15,'romance'),(16,'feminism'),(16,'classic');`;
+
+## The picture
+
+<Fig name="f4-er" wide caption="An entity-relationship (ER) diagram of the library. Boxes are <b>entities</b>, the lines are <b>relationships</b>. The marks on each end say how many: a double bar means exactly one, a crow's foot means many. Book and tag are many-to-many, so a junction table, <b>BOOK_TAG</b>, sits between them." />
+
+Three ideas carry this lesson:
+
+1. **Model the things, then the facts about them.** The nouns in a description (member, book, loan) become entities; the details (name, title, date) become attributes.
+2. **Every relationship has a cardinality.** One-to-one, one-to-many or many-to-many. It decides where the foreign key goes.
+3. **Many-to-many needs a table of its own.** A junction table holds one row per pair and turns one awkward relationship into two simple one-to-many ones.
+
+## Entities and attributes
+
+Start from a plain description of what the app does:
+
+> *Members borrow books. Each book has one author and some tags. A loan records when a book went out and when it came back.*
+
+- **Entities** are the things you need to remember separately and refer to: *member*, *book*, *author*, *loan*, *tag*. Each becomes a table.
+- **Attributes** are facts about one entity: a member's *name* and *city*, a book's *title* and *year*. Each becomes a column.
+
+A useful test: if a "fact" has facts of its own, it's probably an entity. An author has a name, a country and a birth year, so author is an entity, not just a text column on books.
+
+Some things that sound like attributes are really **relationships**: "the book's author" is a link from book to author. And some relationships carry their own attributes: a loan connects a member and a book, and it has dates. That makes *loan* an entity too.
+
+## The three kinds of relationship
+
+| Kind | Example | Where the foreign key goes |
+|---|---|---|
+| **One-to-many** | One author, many books | On the "many" side: `books.author_id` |
+| **One-to-one** | One member, one library card | On either side, with `UNIQUE`; or merge the tables |
+| **Many-to-many** | Books and tags | In a **junction table** with both keys |
+
+### One-to-many is the workhorse
+
+Almost every relationship is one-to-many. The rule is always the same: the child row holds the parent's key. A book points at its author; an author does not hold a list of books. (A list inside one column would break the rule that each cell holds one value; **Basics 5** explains why that matters.)
+
+### One-to-one
+
+Rare, and often a sign two tables could be one. It's useful when part of the data is optional, large, or more sensitive: `members` and `member_private (member_id PK FK, date_of_birth, phone)`. The foreign key is also the primary key, so each member has at most one row.
+
+### Many-to-many and the junction table
+
+A book can have many tags and a tag belongs to many books. Neither table can hold the other's key, because each would need a list. So add a table whose rows are pairs:
+
+```sql
+CREATE TABLE book_tags (
+  book_id INTEGER NOT NULL REFERENCES books(id),
+  tag     TEXT NOT NULL,
+  PRIMARY KEY (book_id, tag)       -- a pair appears only once
+);
+```
+
+The library's `loans` table is a junction table too, between members and books, which happens to carry dates. Junction tables with their own attributes are common: enrolments (student, course, grade), order lines (order, product, quantity).
+
+## Reading an ER diagram
+
+Several notations exist. Crow's foot, used above, is the most common:
+
+| Mark at the end of a line | Means |
+|---|---|
+| A single bar `│` | one |
+| Two bars `‖` | exactly one (one and only one) |
+| A crow's foot `<` | many |
+| A circle `○` with a bar or foot | zero allowed (optional) |
+
+Read each end from the far side: "one *member* has many *loans*; each *loan* belongs to exactly one *member*".
+
+<Callout kind="tip" title="Model the questions, not just the nouns">
+Write down the ten questions the app must answer, such as "which books are overdue?" or "which tags are most popular this month?". Then check each one can be answered from your entities by following the lines. A question you can't answer means a missing entity, attribute or relationship.
+</Callout>
+
+## Common modelling mistakes
+
+- **Lists in a column.** `tags = 'classic,romance'` can't be indexed, checked or joined properly. Use a junction table.
+- **Repeating columns.** `phone1, phone2, phone3` fails on the fourth phone. Use a child table `member_phones`.
+- **Storing what you can compute.** A `loans_count` column on members goes stale. Count the loans instead, until you've measured that it's too slow.
+- **One giant table.** Members, books and loans in one wide table repeats every fact. **Basics 5** fixes this.
+- **Forgetting history.** If you overwrite a book's price, you lose what it cost last year. If history matters, it's an entity.
+
+## Try it
+
+The playground adds the `book_tags` junction table to the library. The query follows both links: from a tag to its books, and from each book to its author.
+
+<Sql title="Many-to-many through a junction table" setup={TAGS} sql={`SELECT t.tag, b.title, a.name AS author
+FROM book_tags t
+JOIN books b   ON b.id = t.book_id
+LEFT JOIN authors a ON a.id = b.author_id
+WHERE t.tag = 'classic'
+ORDER BY b.title;`} />
+
+Change `'classic'` to `'magic-realism'`, or count the tags per book with `GROUP BY b.title`.
+
+## Challenges
+
+<SqlCh setup={TAGS} ask="List every tag on 'Pride and Prejudice' (book 15). Return just the tag." sol={`SELECT tag FROM book_tags WHERE book_id = 15;`} start={`SELECT tag FROM book_tags;`} />
+
+<SqlCh setup={TAGS} ask="For each tag, count how many books carry it. Return the tag and the count." sol={`SELECT tag, COUNT(*) FROM book_tags GROUP BY tag;`} start={`SELECT tag FROM book_tags;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["A blog has posts and comments. Each comment belongs to one post. Where does the foreign key go?", ["posts.comment_id", "comments.post_id", "In a junction table", "Both"], 1, "One post has many comments, so the 'many' side, comments, holds the post's id."],
+  ["Students take many courses and courses have many students. How do you store that?", ["A courses column on students", "A student_id column on courses", "A junction table enrolments(student_id, course_id)", "One table with every student and course"], 2, "Many-to-many always needs a junction table, with one row per student-course pair."],
+  ["In crow's foot notation, what does the three-pronged 'foot' at one end of a line mean?", ["Exactly one", "Optional", "Many", "A primary key"], 2, "The crow's foot means many. A bar means one; a circle means zero is allowed."],
+  ["Which of these is better modelled as an entity than as a text column?", ["A book's title", "A member's city, if you only ever display it", "A book's publisher, with its own address and phone number", "A loan's due date"], 2, "If something has facts of its own, give it its own table. A publisher with an address and phone is an entity."],
+  ["Why is a column like tags = 'classic,romance' a bad idea?", ["Commas aren't allowed", "You can't index, check or join the individual tags properly", "Text columns are slow", "It uses too much disk"], 1, "Each tag should be its own value in its own row, so the database can search, count, constrain and join them."],
+]} />
+
+## Exercises
+
+### 1. Find the entities
+
+A music app: "Users follow artists. Artists release albums, each with tracks. Users make playlists of tracks, in a chosen order. Users can like tracks." List the entities, the relationships with their cardinality, and any junction tables.
+
+<details>
+<summary>Show the answer</summary>
+
+Entities: user, artist, album, track, playlist. Relationships:
+
+- user ↔ artist (follows): many-to-many → junction `follows(user_id, artist_id, since)`.
+- artist → album: one-to-many (or many-to-many for collaborations → `album_artists`).
+- album → track: one-to-many, `tracks.album_id`.
+- user → playlist: one-to-many, `playlists.owner_id`.
+- playlist ↔ track: many-to-many with an attribute → `playlist_tracks(playlist_id, track_id, position)`.
+- user ↔ track (likes): many-to-many → `likes(user_id, track_id, liked_at)`.
+
+</details>
+
+### 2. Fix the design
+
+A table `students(id, name, course1, course2, course3, grade1, grade2, grade3)`. What goes wrong, and what should it be?
+
+<details>
+<summary>Show the answer</summary>
+
+A fourth course has nowhere to go; finding "everyone who takes Physics" means checking three columns; grades are tied to columns by position. Split it: `students(id, name)`, `courses(id, title)`, `enrolments(student_id, course_id, grade, PRIMARY KEY (student_id, course_id))`.
+
+</details>
+
+### 3. One-to-one or not?
+
+A hospital stores patients, and each patient may have at most one emergency contact. Would you use one table or two? Give one reason for each choice.
+
+<details>
+<summary>Show the answer</summary>
+
+**One table** (`patients` with nullable `contact_name`, `contact_phone`) is simplest and fine if contact details are small and always read with the patient. **Two tables** (`emergency_contacts(patient_id PK FK, name, phone)`) is better if contacts are often missing, are protected by stricter permissions, or might later become "many contacts per patient", which then only needs the primary key changed.
+
+</details>
+
+## Build: an ER diagram for a school
+
+Model a school with students, classes, teachers and grades. Each class has one teacher; a teacher can take several classes; students enrol in several classes and get one grade per class per term. Draw the ER diagram with crow's feet, name every junction table, and write the ten questions the head teacher will ask. Check each question can be answered by following lines. Free tools such as dbdiagram.io or draw.io make this quick, or use paper.

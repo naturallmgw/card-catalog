@@ -1,0 +1,6 @@
+---
+// A SQLite playground. sql = starting query; setup = extra SQL run on the library first;
+// blank = start from an empty database instead of the library; extra = named data sets (e.g. "big").
+const { sql = 'SELECT * FROM books;', title = 'SQL playground', setup, blank = false, extra, wide = false } = Astro.props;
+---
+<div class={`sqlpg${wide ? ' wide' : ''}`} data-sql={sql} data-title={title} data-setup={setup} data-blank={blank ? '1' : undefined} data-extra={extra}></div>

@@ -77,8 +77,8 @@ $$('pre.astro-code').forEach((pre) => {
 });
 
 // ---- quizzes ----
-$$('.quiz[data-q]').forEach((el) => {
-  const qs = QUIZ[el.dataset.q]; if (!qs) return;
+$$('.quiz[data-q], .quiz[data-json]').forEach((el) => {
+  const qs = el.dataset.json ? JSON.parse(el.dataset.json) : QUIZ[el.dataset.q]; if (!qs) return;
   let right = 0, answered = 0;
   el.innerHTML = qs.map((q, i) => `<div class="qq" data-i="${i}"><p class="q"><span class="qn">Q${i + 1}.</span>${esc(q[0])}</p><div class="opts">${q[1].map((o, j) => `<button type="button" data-j="${j}">${esc(o)}</button>`).join('')}</div><p class="fb" aria-live="polite"></p></div>`).join('') + '<p class="qscore" aria-live="polite"></p>';
   el.addEventListener('click', (e) => {
