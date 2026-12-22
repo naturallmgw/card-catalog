@@ -3,12 +3,22 @@ layout: ../../layouts/Lesson.astro
 title: "B-tree indexes"
 track: k
 module: k4
-meta: "about 45 minutes · take after SQL 15 · live B+ tree and SQLite playground"
+meta: "about 50 minutes · take after SQL 15 · live B+ tree · SQLite playground · 5-question quiz · 4 exercises"
 lede: "Ask for one row out of ten million and a good database answers in under a millisecond. It isn't magic and it isn't a faster disk. It's a B-tree, the data structure behind almost every index in MySQL, PostgreSQL, SQLite and MongoDB. Build one, break it with splits, and see why it stays so shallow."
-next:
-  href: lessons/joins/
-  label: "Another sample lesson: joining tables"
 ---
+import Fig from '../../components/Fig.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## The picture
+
+<Fig name="k4-btree" wide caption="A B+ tree of keys. To find 58, read the root, follow the signpost to the middle inner node, then to one leaf: three page reads, however many keys the tree holds." />
+
+Three ideas carry this lesson:
+
+1. **A B-tree keeps keys sorted in pages** and puts signposts above them, so a lookup reads one page per level.
+2. **It stays shallow:** with hundreds of keys per page, three or four levels hold billions of keys.
+3. **Leaves are linked in order**, so range scans and ORDER BY read neighbouring keys without going back up the tree.
+
 
 ## The problem: one row in ten million
 
@@ -124,7 +134,63 @@ More to try once the index exists:
 
 ## Check yourself
 
-<div class="quiz" data-q="btree"></div>
+<Quiz q={[
+  [
+   "Why are B-tree nodes so wide (hundreds of keys) in a real database?",
+   [
+    "To save memory",
+    "One node fills one disk page, and reading a page costs the same however many keys it holds",
+    "Because SQL requires it",
+    "To make inserts faster than reads"
+   ],
+   1,
+   "Disks and SSDs read whole pages. Packing hundreds of keys into each page makes the tree shallow, so a lookup touches very few pages."
+  ],
+  [
+   "In a B+ tree, where is every key stored?",
+   [
+    "Only in the root",
+    "In the leaves, with copies in inner nodes as signposts",
+    "In a random node",
+    "In a separate hash table"
+   ],
+   1,
+   "All keys live in the leaves. Inner nodes only hold copies that guide the search, and the leaves are linked in order so range scans can walk across them."
+  ],
+  [
+   "What happens when you insert into a full leaf?",
+   [
+    "The insert fails",
+    "The leaf splits in two and a separator key goes up to the parent",
+    "The whole tree is rebuilt",
+    "The key goes into the root"
+   ],
+   1,
+   "The leaf splits and the parent gets a new signpost. If the parent overflows, it splits too, and if the root splits the tree grows one level taller. That is how every leaf stays the same depth."
+  ],
+  [
+   "You have an index on (last_name, first_name). Which query can use it to seek?",
+   [
+    "WHERE first_name = 'Mahi'",
+    "WHERE last_name = 'Rahman'",
+    "WHERE first_name LIKE '%a'",
+    "None of them"
+   ],
+   1,
+   "The index is sorted by last_name first, so a condition on last_name can jump straight to the right place. Searching only by first_name would have to look through the whole index. This is the leftmost prefix rule."
+  ],
+  [
+   "Why do random UUID primary keys make InnoDB inserts slower than an AUTO_INCREMENT key?",
+   [
+    "UUIDs are longer to type",
+    "Each insert lands on a random leaf page, causing scattered page splits and cache misses",
+    "InnoDB can't index strings",
+    "They aren't slower"
+   ],
+   1,
+   "Increasing keys always go to the rightmost leaf, which stays in memory and fills neatly. Random keys hit pages all over the tree, split pages that are only half full and push useful pages out of the buffer pool. Time-ordered IDs such as UUIDv7 avoid this."
+  ]
+]} />
 
 ## Exercises
 

@@ -3,12 +3,22 @@ layout: ../../layouts/Lesson.astro
 title: "Joining tables"
 track: s
 module: s6
-meta: "about 40 minutes · works in MySQL, PostgreSQL and SQLite · live playground"
+meta: "about 50 minutes · works in MySQL, PostgreSQL and SQLite · join viewer · live playground · 5 challenges · 5-question quiz · 3 exercises"
 lede: "A well-designed database keeps each fact in one place, so the answer to almost any real question is spread across several tables. A join puts the pieces back together. Learn the four kinds, watch them happen row by row, and avoid the mistakes that quietly give wrong answers."
-next:
-  href: lessons/aggregation/
-  label: "Next sample lesson: the MongoDB aggregation pipeline"
 ---
+import Fig from '../../components/Fig.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## The picture
+
+<Fig name="s6-join" wide caption="Rows from members and loans are paired up wherever member ids match. INNER JOIN keeps only pairs; LEFT JOIN also keeps members with no loans, filling the loan columns with NULL." />
+
+Three ideas carry this lesson:
+
+1. **A join builds new, wider rows** by pairing a row from one table with each matching row from another.
+2. **INNER keeps matches only; LEFT keeps every row of the left table**, with NULLs where nothing matched.
+3. **Joins can multiply rows.** A member with four loans appears four times, which is right for a list and wrong for a sum unless you mean it.
+
 
 ## Why the data is split up
 
@@ -153,7 +163,63 @@ You describe *what* to combine; the database chooses *how*. The three classic me
 
 ## Check yourself
 
-<div class="quiz" data-q="joins"></div>
+<Quiz q={[
+  [
+   "members has 6 rows and loans has 15. Every loan belongs to a member. How many rows does members INNER JOIN loans ON loans.member_id = members.id return?",
+   [
+    "6",
+    "15",
+    "21",
+    "90"
+   ],
+   1,
+   "Each loan matches exactly one member, so you get one row per loan. Members with no loans disappear, and members with several loans appear several times."
+  ],
+  [
+   "You LEFT JOIN members to loans, then add WHERE loans.returned IS NOT NULL. What happens to Sam, who has no loans?",
+   [
+    "Sam stays, with NULLs",
+    "Sam disappears",
+    "The query fails",
+    "Sam appears once per book"
+   ],
+   1,
+   "Sam's row has NULL in every loans column, and WHERE throws away rows where the condition is not true. A condition on the right-hand table in WHERE quietly turns a LEFT join back into an INNER join. Put it in the ON clause instead if you want to keep Sam."
+  ],
+  [
+   "Which query finds members with no loans?",
+   [
+    "... INNER JOIN loans l ON ... WHERE l.id IS NULL",
+    "... LEFT JOIN loans l ON ... WHERE l.id IS NULL",
+    "... LEFT JOIN loans l ON ... WHERE l.id = NULL",
+    "... CROSS JOIN loans l WHERE l.id IS NULL"
+   ],
+   1,
+   "A LEFT join keeps unmatched members with NULLs on the loans side, and IS NULL picks them out. \"= NULL\" is never true, because comparing anything with NULL gives unknown."
+  ],
+  [
+   "MySQL doesn't support FULL OUTER JOIN. How do you get the same result there?",
+   [
+    "Use OUTER JOIN",
+    "A LEFT JOIN UNION a RIGHT JOIN",
+    "A CROSS JOIN with WHERE",
+    "You can't"
+   ],
+   1,
+   "Run the LEFT JOIN and the RIGHT JOIN and combine them with UNION, which also removes the duplicate matched rows. PostgreSQL, SQL Server and SQLite 3.39 and later support FULL JOIN directly."
+  ],
+  [
+   "Why can COUNT(*) give 1 instead of 0 for an author with no books in a LEFT JOIN with GROUP BY?",
+   [
+    "COUNT(*) counts rows, and the author's row with NULLs is still a row",
+    "LEFT JOIN adds a fake book",
+    "It's a bug in MySQL",
+    "GROUP BY rounds up"
+   ],
+   0,
+   "COUNT(*) counts rows, including the one row the LEFT JOIN keeps for the author. COUNT(b.id) counts only non-NULL values, so it gives 0."
+  ]
+]} />
 
 ## Challenges
 
@@ -171,3 +237,66 @@ Each one runs against its own fresh copy of the library and checks your result a
 Isaac Asimov has no books in the library. A LEFT JOIN keeps him as one row with NULL in every `books` column. `COUNT(*)` counts that row and says 1; `COUNT(b.id)` skips NULLs and says 0. And Beowulf, whose author is unknown, doesn't appear at all, because the query starts from `authors`.
 
 </details>
+
+## Exercises
+
+### 1. Books nobody has borrowed
+
+Write the query, then say which kind of join it needs and why.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT b.title
+FROM books b
+LEFT JOIN loans l ON l.book_id = b.id
+WHERE l.id IS NULL
+ORDER BY b.title;
+```
+
+A LEFT JOIN from `books` keeps every book; the ones with no loan have NULL in `l.id`. Five of the seventeen books have never been borrowed. `NOT EXISTS` (**SQL 7**) gives the same answer.
+
+</details>
+
+### 2. Loans per city
+
+Count loans per member city, including cities whose members have no loans, busiest first.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT m.city, COUNT(l.id) AS loans
+FROM members m
+LEFT JOIN loans l ON l.member_id = m.id
+GROUP BY m.city
+ORDER BY loans DESC, m.city;
+```
+
+Dhaka 10, Chattogram 3, Sylhet 2, Khulna 0. `COUNT(l.id)` gives Khulna 0; `COUNT(*)` would wrongly give 1 for Sam's unmatched row.
+
+</details>
+
+### 3. Three tables
+
+List each loan of a book by a Bangladeshi author, as author name and title.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT a.name, b.title
+FROM loans l
+JOIN books b   ON b.id = l.book_id
+JOIN authors a ON a.id = b.author_id
+WHERE a.country = 'Bangladesh';
+```
+
+Three rows: Humayun Ahmed's Moyurakkhi and Nondito Noroke, and Begum Rokeya's Sultana's Dream. Each join adds one table; inner joins are right here because every loan has a book.
+
+</details>
+
+## Build: who borrowed what, who never borrowed, and books nobody touched
+
+On your own MySQL or PostgreSQL copy of the library, write three reports: every loan with member and title, members who never borrowed, and books never borrowed. Then write a fourth that shows every member and every book side by side in one result, matched where a loan links them: a FULL JOIN in PostgreSQL, and the LEFT JOIN UNION RIGHT JOIN version in MySQL.

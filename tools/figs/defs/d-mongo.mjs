@@ -125,4 +125,29 @@ F['m6-pipeline'] = svg(860, 225,
   t(280, 204, 'The collection itself is never changed.', { size: 12, sans: true, c: 'mute' }),
 );
 
+F['s6-join'] = svg(860, 275,
+  tbl(20, 20, { name: 'members', cols: ['id', 'name'], rows: [[1, 'Ayesha'], [4, 'Rafi'], [6, 'Sam']], widths: [34, 90] }),
+  tbl(200, 20, { name: 'loans', cols: ['id', 'member_id', 'book'], rows: [[1, 1, 3], [2, 1, 7], [7, 4, 12]], widths: [34, 80, 50] }),
+  ar(145, 82, 196, 82, { c: 'mute', dash: '4 3' }), t(200, 140, 'ON members.id = loans.member_id', { size: 11, c: 'mute' }),
+  t(560, 14, 'INNER JOIN', { size: 12, w: 700, c: 'acc' }),
+  tbl(440, 26, { cols: ['name', 'loan', 'book'], rows: [['Ayesha', 1, 3], ['Ayesha', 2, 7], ['Rafi', 7, 12]], widths: [90, 50, 50], hl: {} }),
+  t(560, 136, 'LEFT JOIN', { size: 12, w: 700, c: 'acc' }),
+  tbl(440, 148, { cols: ['name', 'loan', 'book'], rows: [['Ayesha', 1, 3], ['Ayesha', 2, 7], ['Rafi', 7, 12], ['Sam', null, null]], widths: [90, 50, 50], hl: { 3: C.ok } }),
+  t(745, 60, 'one row per\nmatching pair', { size: 11, c: 'mute' }),
+  t(745, 205, 'Sam has no loans:\nkept, with NULLs', { size: 11, c: 'mute' }),
+  t(200, 200, 'A join builds new, wider rows by pairing rows up.', { size: 12, sans: true }),
+  t(200, 222, "Ayesha's row pairs with each of her loans (two shown here).", { size: 12, sans: true, c: 'mute' }),
+);
+
+F['k4-btree'] = svg(860, 250,
+  box(360, 16, 140, 40, '40 | 80', { fill: 'paper2', sub: 'root', subsize: 10 }),
+  box(110, 96, 140, 40, '15 | 27', { fill: 'paper2' }), box(360, 96, 140, 40, '52 | 66', { fill: 'paper2' }), box(610, 96, 140, 40, '91 | 99', { fill: 'paper2' }),
+  ar(390, 56, 190, 94, { c: 'mute' }), ar(430, 56, 430, 94, { c: 'mute' }), ar(470, 56, 670, 94, { c: 'mute' }),
+  ...[['3 8 12', 20], ['15 21', 110], ['27 33', 200], ['40 47', 290], ['52 58 61', 380], ['66 72', 470], ['80 85', 560], ['91 94', 650], ['99 104', 740]].map(([k, x]) => box(x, 176, 84, 34, k, { size: 11.5, w: 400 })),
+  ...[20, 110, 200, 290, 380, 470, 560, 650].map((x) => ar(x + 84, 193, x + 90, 193, { c: 'k' })),
+  ...[[180, 62], [180, 152], [180, 242], [430, 332], [430, 422], [430, 512], [680, 602], [680, 692], [680, 782]].map(([x1, x2]) => ar(x1, 136, x2, 174, { c: 'line' })), ar(430, 136, 422, 174, { c: 'acc', sw: 2 }), ar(430, 56, 430, 94, { c: 'acc', sw: 2 }),
+  t(625, 36, 'find 58: root → middle → leaf', { size: 12, c: 'acc', w: 700 }),
+  t(430, 232, 'Inner nodes hold signposts; every key lives in a leaf, and the leaves are linked in order for range scans.', { size: 11.5, sans: true }),
+);
+
 export default F;
