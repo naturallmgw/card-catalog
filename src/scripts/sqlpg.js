@@ -2,18 +2,13 @@
 // SQL runs in real SQLite, compiled to WebAssembly (sql.js), entirely in the browser.
 import initSqlJs from 'sql.js';
 import wasmUrl from 'sql.js/dist/sql-wasm-browser.wasm?url';
-import { SQL_SETUP } from './library.js';
+import { SQL_SETUP, EXTRA } from './library.js';
 import { $, $$, esc, editorKeys } from './util.js';
 
 let sqlPromise;
 const getSQL = () => (sqlPromise ||= initSqlJs({ locateFile: () => wasmUrl }));
 
-// Extra data some lessons need. "big" adds a 200,000-row table for timing indexes.
-const EXTRA = {
-  big: `CREATE TABLE readings (id INTEGER PRIMARY KEY, sensor INTEGER, value REAL, taken TEXT);
-WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200000)
-INSERT INTO readings SELECT i, (i * 7919) % 5000, ((i * 104729) % 10000) / 100.0, date('2026-01-01', '+' || (i % 365) || ' days') FROM n;`,
-};
+
 
 // o: { extra: 'big', setup: 'SQL…', blank: true }. Foreign keys are enforced, as in MySQL and PostgreSQL.
 async function newDb(o = {}) {

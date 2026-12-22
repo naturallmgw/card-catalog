@@ -1,0 +1,205 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Window functions"
+track: s
+module: s14
+meta: "about 60 minutes · works in MySQL 8, PostgreSQL and SQLite · live playground · 5 challenges · 5-question quiz · 3 exercises"
+lede: "Window functions compute across related rows without collapsing them into groups: a running total, a rank within each genre, the gap since a member's previous loan. Learn OVER, PARTITION BY and ORDER BY inside the window, ROW_NUMBER, RANK and DENSE_RANK, LAG and LEAD, running totals and moving averages with frames, and the top-N-per-group pattern you'll use constantly."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="s14-window" wide caption="Each loan keeps its own row. PARTITION BY splits the rows into windows, one per member; ORDER BY sets the order inside each window; the window functions then number the rows, count as they go, or look at the row before." />
+
+Three ideas carry this lesson:
+
+1. **A window function adds a column without removing rows.** GROUP BY gives one row per group; a window keeps every row and computes over its group.
+2. **`OVER (PARTITION BY … ORDER BY …)` defines the window.** Partition says which rows belong together; order says their sequence.
+3. **Frames decide how far the window reaches.** "From the start to this row" gives a running total; "the 2 rows before to this row" gives a moving average.
+
+## OVER and PARTITION BY
+
+```sql
+SELECT title, genre, copies,
+       SUM(copies) OVER ()                   AS all_copies,
+       SUM(copies) OVER (PARTITION BY genre) AS genre_copies
+FROM books;
+```
+
+- `OVER ()` with nothing inside: the window is every row. Each book shows the library's total copies.
+- `OVER (PARTITION BY genre)`: the window is the rows with the same genre.
+- Any aggregate (`SUM`, `COUNT`, `AVG`, `MIN`, `MAX`) can be used as a window function.
+
+Now "what share of its genre's copies does each book have?" is one division: `copies * 1.0 / SUM(copies) OVER (PARTITION BY genre)`.
+
+## Numbering: ROW_NUMBER, RANK, DENSE_RANK
+
+```sql
+SELECT title, year,
+       ROW_NUMBER() OVER (ORDER BY year DESC) AS row_num,
+       RANK()       OVER (ORDER BY year DESC) AS rnk,
+       DENSE_RANK() OVER (ORDER BY year DESC) AS dense
+FROM books;
+```
+
+| year | ROW_NUMBER | RANK | DENSE_RANK |
+|---|---|---|---|
+| 2002 | 1 | 1 | 1 |
+| 1990 | 2 | 2 | 2 |
+| 1987 | 3 | 3 | 3 |
+| 1987 | 4 | 3 | 3 |
+| 1985 | 5 | 5 | 4 |
+
+- `ROW_NUMBER` always counts 1, 2, 3; ties get different numbers, in no promised order.
+- `RANK` gives ties the same number and then skips (like sports positions).
+- `DENSE_RANK` gives ties the same number and doesn't skip.
+- `NTILE(4)` splits the rows into four nearly equal buckets (quartiles).
+
+## Looking at neighbours: LAG and LEAD
+
+```sql
+SELECT member_id, loaned,
+       LAG(loaned)  OVER (PARTITION BY member_id ORDER BY loaned) AS previous,
+       LEAD(loaned) OVER (PARTITION BY member_id ORDER BY loaned) AS next
+FROM loans;
+```
+
+`LAG(x)` is the value of x on the previous row of the window; `LEAD(x)` the next row. The first row's LAG is NULL (or a default: `LAG(x, 1, 'none')`). `FIRST_VALUE(x)` and `LAST_VALUE(x)` give the window's first and last values.
+
+## Running totals and frames
+
+When a window has an `ORDER BY`, aggregates become running aggregates:
+
+```sql
+SELECT loaned,
+       COUNT(*) OVER (ORDER BY loaned) AS loans_so_far
+FROM loans;
+```
+
+That's because the default **frame** with ORDER BY is "from the first row up to this one" (precisely `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`). You can set the frame yourself:
+
+```sql
+AVG(days) OVER (ORDER BY loaned ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)  -- moving average of 3
+SUM(x)    OVER (ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) -- running total
+SUM(x)    OVER (ORDER BY d ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) -- total still to come
+```
+
+- `ROWS` counts physical rows. `RANGE` treats rows with the same ORDER BY value as one step, so ties are summed together. With ties in the order, the two give different running totals.
+- `LAST_VALUE` surprises people: with the default frame, the "last" row is the current one. Use `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`.
+
+## Top N per group
+
+The most-used window pattern. "The top book per genre by loans":
+
+```sql
+WITH ranked AS (
+  SELECT b.genre, b.title, COUNT(l.id) AS loans,
+         ROW_NUMBER() OVER (PARTITION BY b.genre ORDER BY COUNT(l.id) DESC, b.title) AS rn
+  FROM books b LEFT JOIN loans l ON l.book_id = b.id
+  GROUP BY b.id, b.genre, b.title
+)
+SELECT genre, title, loans FROM ranked WHERE rn <= 3;
+```
+
+Window functions run after `WHERE`, `GROUP BY` and `HAVING`, so you can't filter on them directly in the same query: wrap the query in a CTE or derived table, then filter. (PostgreSQL has no shortcut; some databases, such as DuckDB and Snowflake, have `QUALIFY`.) Use `RANK` instead of `ROW_NUMBER` if ties should all be included.
+
+<Callout kind="tip" title="Name a window once">
+If several functions share a window, name it: <code>… ROW_NUMBER() OVER w, LAG(loaned) OVER w FROM loans WINDOW w AS (PARTITION BY member_id ORDER BY loaned)</code>. MySQL 8, PostgreSQL and SQLite all support the WINDOW clause.
+</Callout>
+
+## Try it
+
+Each member's loans in order: their number, the previous loan date, and the gap in days.
+
+<Sql title="Loan history per member" sql={`SELECT m.name, l.loaned,
+       ROW_NUMBER() OVER w AS nth,
+       LAG(l.loaned) OVER w AS previous,
+       julianday(l.loaned) - julianday(LAG(l.loaned) OVER w) AS gap_days,
+       COUNT(*) OVER (PARTITION BY m.id) AS total
+FROM loans l JOIN members m ON m.id = l.member_id
+WINDOW w AS (PARTITION BY m.id ORDER BY l.loaned)
+ORDER BY m.name, l.loaned;`} />
+
+Then try the top-N query above; a running count of loans across the library by date; and each book's copies as a share of its genre's.
+
+## Challenges
+
+<SqlCh ask="Number each member's loans in date order (1 for their first loan). Return member_id, loaned and the number." sol={`SELECT member_id, loaned, ROW_NUMBER() OVER (PARTITION BY member_id ORDER BY loaned) FROM loans;`} start={`SELECT member_id, loaned FROM loans;`} />
+
+<SqlCh ask="For each book, show its title, genre and the total copies in its genre." sol={`SELECT title, genre, SUM(copies) OVER (PARTITION BY genre) FROM books;`} start={`SELECT title, genre, copies FROM books;`} />
+
+<SqlCh ask="Rank books by year, newest first, so that the two 1987 books share a rank and the next rank is skipped. Return title, year and the rank." sol={`SELECT title, year, RANK() OVER (ORDER BY year DESC) FROM books;`} start={`SELECT title, year, ROW_NUMBER() OVER (ORDER BY year DESC) FROM books;`} />
+
+<SqlCh ask="Show each loan's id, loan date and the number of loans started on or before that date (a running count by loan date)." sol={`SELECT id, loaned, COUNT(*) OVER (ORDER BY loaned) FROM loans;`} start={`SELECT id, loaned FROM loans ORDER BY loaned;`} />
+
+<SqlCh ask="Find the newest book in each genre. Return genre, title and year (one per genre; for ties, the smaller id)." sol={`WITH r AS (
+  SELECT genre, title, year, ROW_NUMBER() OVER (PARTITION BY genre ORDER BY year DESC, id) AS rn FROM books
+)
+SELECT genre, title, year FROM r WHERE rn = 1;`} start={`SELECT genre, title, year,
+       ROW_NUMBER() OVER (PARTITION BY genre ORDER BY year DESC, id) AS rn
+FROM books;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["How does a window function differ from GROUP BY?", ["It's faster", "It keeps every row and adds a computed column", "It only works on numbers", "It removes duplicates"], 1, "GROUP BY collapses each group to one row; a window function computes over a group but returns a value for every row."],
+  ["Three books tie for first. What do RANK and DENSE_RANK give the next book?", ["RANK 2, DENSE_RANK 2", "RANK 4, DENSE_RANK 2", "RANK 4, DENSE_RANK 4", "RANK 2, DENSE_RANK 4"], 1, "RANK skips past the tied positions (1, 1, 1, 4); DENSE_RANK doesn't (1, 1, 1, 2)."],
+  ["What is LAG(loaned) on a member's first loan?", ["The same date", "NULL", "0", "The next date"], 1, "There's no previous row, so it's NULL unless you give LAG a default."],
+  ["Why can't you write WHERE ROW_NUMBER() OVER (…) <= 3?", ["ROW_NUMBER can't be compared", "Window functions are computed after WHERE, so wrap the query and filter outside", "It's allowed", "WHERE only takes columns"], 1, "WHERE runs before windows exist. Use a CTE or derived table, then filter on the result."],
+  ["SUM(x) OVER (ORDER BY d) gives a running total. Why?", ["ORDER BY always sums", "With ORDER BY, the default frame runs from the first row to the current row", "It's a special case of SUM", "It doesn't"], 1, "The default frame with ORDER BY is RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW."],
+]} />
+
+## Exercises
+
+### 1. Loan streaks
+
+For each member, find the longest gap in days between two of their consecutive loans.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+WITH gaps AS (
+  SELECT member_id,
+         julianday(loaned) - julianday(LAG(loaned) OVER (PARTITION BY member_id ORDER BY loaned)) AS gap
+  FROM loans
+)
+SELECT m.name, MAX(g.gap) AS longest_gap
+FROM gaps g JOIN members m ON m.id = g.member_id
+GROUP BY m.id, m.name;
+```
+
+Ayesha 51, Tanvir 44, Nusrat 36, Rafi 32, Maya 22.
+
+</details>
+
+### 2. Top three books per genre
+
+Write the top-3-per-genre query by number of loans, including ties at third place. Which genre returns more than three rows, and why?
+
+<details>
+<summary>Show the answer</summary>
+
+Use `RANK()` instead of `ROW_NUMBER()` and keep `rnk <= 3`. Fiction: One Hundred Years of Solitude has 3 loans (rank 1), and six fiction books tie with 1 loan each at rank 2, so all seven are returned.
+
+</details>
+
+### 3. ROWS or RANGE?
+
+Loans 3 and 5 started on different days, but imagine two loans on the same day. What's the difference between `COUNT(*) OVER (ORDER BY loaned ROWS UNBOUNDED PRECEDING)` and the same with `RANGE`?
+
+<details>
+<summary>Show the answer</summary>
+
+With `ROWS`, the two same-day loans get consecutive counts (say 4 and 5), in an arbitrary order. With `RANGE` (the default), rows with the same `loaned` are peers and are counted together, so both show 5. For running totals over values with ties, RANGE is usually what people expect, and ROWS with a unique tie-breaker in ORDER BY is the predictable alternative.
+
+</details>
+
+## Build: loan streaks and top books per genre
+
+Write a member report with each member's first loan, latest loan, number of loans, average gap between loans and longest gap, all in one query using window functions inside CTEs. Then a genre report with the top three books per genre by loans, ties included.

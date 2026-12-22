@@ -13,8 +13,8 @@ const props = (tag) => {
 };
 (async () => {
   const SQL = await initSqlJs();
-  const { SQL_SETUP } = await import(path.resolve('src/scripts/library.js'));
-  const newDb = (o) => { const db = new SQL.Database(); if (!o.blank) db.exec(SQL_SETUP); db.exec('PRAGMA foreign_keys = ON;'); if (o.setup) db.exec(o.setup); return db; };
+  const { SQL_SETUP, EXTRA } = await import(path.resolve('src/scripts/library.js'));
+  const newDb = (o) => { const db = new SQL.Database(); if (!o.blank) db.exec(SQL_SETUP); if (o.extra) for (const k of o.extra.split(/\s+/)) if (EXTRA[k]) db.exec(EXTRA[k]); db.exec('PRAGMA foreign_keys = ON;'); if (o.setup) db.exec(o.setup); return db; };
   let bad = 0, n = 0;
   for (const f of fs.readdirSync(dir).filter((f) => f.endsWith('.mdx'))) {
     const slug = f.replace('.mdx', ''); if (only.length && !only.includes(slug)) continue;

@@ -1,0 +1,178 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Indexes from the outside"
+track: s
+module: s15
+meta: "about 50 minutes · MySQL, PostgreSQL and SQLite plans compared · live playground with 200,000 rows · 3 challenges · 5-question quiz · 3 exercises"
+lede: "An index is a sorted copy of some columns that lets the database jump to rows instead of reading them all. This card is the user's view: when to create one, composite and covering indexes, the leftmost-prefix rule, how to read EXPLAIN in MySQL, PostgreSQL and SQLite, and the conditions that make the database ignore an index you thought it would use. Core 4 then opens the box."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="s15-index" wide caption="An index on books(year) keeps the years in sorted order, each with a pointer to its row. To find 1910, the database searches the short sorted list and follows one pointer, instead of reading the whole table." />
+
+Three ideas carry this lesson:
+
+1. **An index trades write speed and space for read speed.** Every insert, update and delete must also update each index on the table.
+2. **Column order in a composite index matters.** An index on `(member_id, loaned)` helps queries that start with `member_id`, not queries on `loaned` alone.
+3. **Prove it with EXPLAIN.** Don't guess whether an index is used: ask the database for its plan, before and after.
+
+## Creating and dropping indexes
+
+```sql
+CREATE INDEX idx_loans_member ON loans (member_id);
+CREATE UNIQUE INDEX idx_members_email ON members (email);
+DROP INDEX idx_loans_member;                 -- MySQL: DROP INDEX idx_loans_member ON loans;
+```
+
+What gets an index automatically: the PRIMARY KEY and every UNIQUE constraint. In MySQL, foreign key columns too; in PostgreSQL and SQLite, **not** foreign keys, which you usually want to index yourself, because joins and cascade checks search them.
+
+## What indexes help
+
+- `WHERE col = value` and `WHERE col IN (…)`: jump straight to the rows.
+- Ranges: `WHERE col > value`, `BETWEEN`, `LIKE 'prefix%'`.
+- `ORDER BY col` (with `LIMIT`): read the index in order and stop early, with no sort.
+- Joins: find the matching rows in the other table for each row.
+- `MIN(col)` and `MAX(col)`: read one end of the index.
+
+What they don't: conditions that wrap the column in a function or expression, `LIKE '%suffix'`, and conditions that match most of the table (reading everything is then cheaper than many index jumps).
+
+## Composite indexes and the leftmost prefix
+
+```sql
+CREATE INDEX idx_loans_member_date ON loans (member_id, loaned);
+```
+
+The index is sorted by `member_id`, and by `loaned` within each member, like a phone book sorted by surname then first name.
+
+| Query | Can seek with this index? |
+|---|---|
+| `WHERE member_id = 3` | Yes |
+| `WHERE member_id = 3 AND loaned >= '2026-11-01'` | Yes, on both columns |
+| `WHERE member_id = 3 ORDER BY loaned` | Yes, and no sort needed |
+| `WHERE loaned >= '2026-11-01'` | No: dates are sorted only within each member |
+| `WHERE member_id > 2 AND loaned = '2026-11-12'` | Only on `member_id`: after a range, later columns can't be used to seek |
+
+Rule of thumb for column order: columns tested with `=` first, then the column used for a range or for sorting.
+
+## Covering indexes
+
+If an index contains every column a query needs, the database answers from the index alone and never touches the table. That's a **covering index**:
+
+```sql
+SELECT loaned FROM loans WHERE member_id = 3 ORDER BY loaned;   -- covered by (member_id, loaned)
+```
+
+PostgreSQL lets you add non-key columns just for covering: `CREATE INDEX … ON loans (member_id) INCLUDE (returned)`.
+
+## Reading EXPLAIN
+
+Each database shows its plan differently. Look for whether it scans the whole table or searches an index, and how many rows it expects.
+
+```sql
+-- SQLite
+EXPLAIN QUERY PLAN SELECT * FROM loans WHERE member_id = 3;
+--  SCAN loans                                                  (no index)
+--  SEARCH loans USING INDEX idx_loans_member (member_id=?)     (with one)
+
+-- MySQL
+EXPLAIN SELECT * FROM loans WHERE member_id = 3;
+--  type: ALL, key: NULL, rows: 15                (full scan)
+--  type: ref, key: idx_loans_member, rows: 3     (index lookup)
+
+-- PostgreSQL
+EXPLAIN SELECT * FROM loans WHERE member_id = 3;
+--  Seq Scan on loans  (cost=0.00..1.19 rows=3 width=…)  Filter: (member_id = 3)
+--  Index Scan using idx_loans_member on loans  (cost=…)  Index Cond: (member_id = 3)
+```
+
+| Meaning | SQLite | MySQL `type` | PostgreSQL node |
+|---|---|---|---|
+| Read the whole table | `SCAN t` | `ALL` | Seq Scan |
+| Use an index to find rows | `SEARCH t USING INDEX` | `ref`, `range`, `eq_ref` | Index Scan, Bitmap Index Scan |
+| Answer from the index alone | `USING COVERING INDEX` | Extra: `Using index` | Index Only Scan |
+| Sort needed | `USE TEMP B-TREE FOR ORDER BY` | Extra: `Using filesort` | Sort |
+
+`EXPLAIN ANALYZE` (PostgreSQL, MySQL 8.0.18+) actually runs the query and shows real times and row counts beside the estimates. **Design 8** reads plans in depth.
+
+<Callout kind="warn" title="On tiny tables, the database ignores your index">
+With 15 rows, reading the whole table is cheaper than using an index, so PostgreSQL will often choose a Seq Scan even when an index exists. That's correct, not a bug. Test indexes on realistic amounts of data, like the 200,000-row table below.
+</Callout>
+
+## Try it: make a slow search fast
+
+This playground adds a `readings` table with **200,000 rows**. Run it as it is: note the time and the plan, `SCAN readings`.
+
+<Sql title="200,000 readings" extra="big" sql={`SELECT COUNT(*), ROUND(AVG(value), 2) FROM readings WHERE sensor = 42;
+EXPLAIN QUERY PLAN SELECT COUNT(*), ROUND(AVG(value), 2) FROM readings WHERE sensor = 42;`} />
+
+Now replace the query with this line alone, run it once, then put the original query back and run it again:
+
+```sql
+CREATE INDEX idx_readings_sensor ON readings (sensor);
+```
+
+The plan becomes `SEARCH readings USING INDEX idx_readings_sensor (sensor=?)` and the time drops sharply. Then try `WHERE sensor + 0 = 42` (the index is ignored), and `SELECT sensor FROM readings WHERE sensor BETWEEN 10 AND 20` (a covering index).
+
+## Challenges
+
+<SqlCh extra="big" ask="Create an index named idx_readings_sensor on readings(sensor). The check shows the plan for WHERE sensor = 42." sol={`CREATE INDEX idx_readings_sensor ON readings (sensor);`} check={`EXPLAIN QUERY PLAN SELECT * FROM readings WHERE sensor = 42;`} start={`-- create the index here
+`} />
+
+<SqlCh ask="Create one index on loans so that WHERE member_id = 3 ORDER BY loaned is answered from the index alone (a covering index). Name it idx_loans_member_date. The check shows the plan." sol={`CREATE INDEX idx_loans_member_date ON loans (member_id, loaned);`} check={`EXPLAIN QUERY PLAN SELECT loaned FROM loans WHERE member_id = 3 ORDER BY loaned;`} start={`CREATE INDEX idx_loans_member_date ON loans (loaned, member_id);`} />
+
+<SqlCh ask="Create a partial index named idx_loans_out on loans(loaned) that only covers loans not yet returned, so the list of books out, oldest first, reads it in order. The check shows the plan." sol={`CREATE INDEX idx_loans_out ON loans (loaned) WHERE returned IS NULL;`} check={`EXPLAIN QUERY PLAN SELECT id, loaned FROM loans WHERE returned IS NULL ORDER BY loaned;`} start={`CREATE INDEX idx_loans_out ON loans (loaned);`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Which index helps WHERE member_id = 5 AND loaned > '2026-10-01' most?", ["(loaned)", "(loaned, member_id)", "(member_id, loaned)", "(returned)"], 2, "Equality column first, then the range column: the database seeks to member 5, then to October."],
+  ["You have an index on (member_id, loaned). Can WHERE loaned > '2026-10-01' seek with it?", ["Yes", "No: loaned is only sorted within each member", "Only in MySQL", "Only with ORDER BY"], 1, "That's the leftmost-prefix rule. You'd need an index that starts with loaned."],
+  ["What is a covering index?", ["An index on every column", "An index that holds every column the query needs, so the table isn't read", "A unique index", "An index on a view"], 1, "Covered queries are answered from the index alone: Index Only Scan in PostgreSQL, Using index in MySQL."],
+  ["Why can't WHERE LOWER(name) = 'sam lee' use an index on name?", ["LOWER is slow", "The index is sorted by name, not by LOWER(name)", "Text can't be indexed", "It can"], 1, "Wrap the column in a function and the sort order no longer helps. An expression index on LOWER(name) would."],
+  ["What does every extra index cost?", ["Nothing", "Disk space and slower inserts, updates and deletes", "Slower SELECTs", "A table lock"], 1, "Each write must update every index. Index what your queries need, not every column."],
+]} />
+
+## Exercises
+
+### 1. Design the indexes
+
+These are the app's three most frequent queries. Propose the fewest indexes that serve them all: (a) a member's loans newest first; (b) all loans still out; (c) books by genre, sorted by title.
+
+<details>
+<summary>Show the answer</summary>
+
+(a) `loans (member_id, loaned)` (read it backwards for newest first). (b) A partial index in PostgreSQL and SQLite: `CREATE INDEX … ON loans (loaned) WHERE returned IS NULL`; elsewhere an index on `returned`. (c) `books (genre, title)`. Three indexes, each matched to one access pattern.
+
+</details>
+
+### 2. Read the plans
+
+What does each SQLite plan tell you? (a) `SCAN books`; (b) `SEARCH loans USING INDEX idx_loans_member (member_id=?)`; (c) `SEARCH loans USING COVERING INDEX idx_loans_member_date (member_id=?)`; (d) `SCAN books` followed by `USE TEMP B-TREE FOR ORDER BY`.
+
+<details>
+<summary>Show the answer</summary>
+
+(a) Every row of books is read. (b) The index finds the member's rows, then each row is fetched from the table. (c) Everything is read from the index; the table is never touched. (d) A full scan, then a separate sort: an index on the ORDER BY column could remove both.
+
+</details>
+
+### 3. Why is it ignored?
+
+An index exists on `books(title)`, but `SELECT * FROM books WHERE title LIKE '%Dream'` scans. And `SELECT * FROM books WHERE title LIKE 'The%'` still scans in SQLite. Why?
+
+<details>
+<summary>Show the answer</summary>
+
+A leading `%` means the match could be anywhere, and the index is sorted from the first character, so it can't help. The second is a SQLite detail: its `LIKE` is case-insensitive, while the index uses the default case-sensitive order, so SQLite only uses an index for `LIKE 'prefix%'` when the index uses `COLLATE NOCASE` or `PRAGMA case_sensitive_like` is on. In PostgreSQL the equivalent needs a `text_pattern_ops` index (or the C collation).
+
+</details>
+
+## Build: make a slow search fast, and prove it
+
+In the 200,000-row playground, write three slow queries: one by sensor, one by date range, one by sensor and date sorted by value. For each, record the time and plan, add the best index, and record them again. Then add all three indexes at once and time a batch of 10,000 inserts with and without them.

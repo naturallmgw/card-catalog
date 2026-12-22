@@ -1,0 +1,174 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Dialects side by side"
+track: s
+module: s16
+meta: "about 45 minutes · MySQL, PostgreSQL, SQLite and SQL Server compared · live playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "SQL is a standard, and every database bends it. Quoting, strings, booleans, dates and times, limiting rows, automatic ids, upserts, case sensitivity and collations all differ. Collect the differences in one place, learn which habits keep SQL portable, and port a schema and ten queries from MySQL to PostgreSQL."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="s16-dialects" wide caption="The same ideas, four spellings. Most of a query is identical everywhere; the differences cluster in a few places: quoting, limits, ids, string joining, dates, booleans, upserts and case rules." />
+
+Three ideas carry this lesson:
+
+1. **Most SQL is portable.** SELECT, joins, grouping, subqueries, CTEs and window functions read the same in all four.
+2. **The differences are predictable.** They're in the same places every time, so a short checklist catches nearly all of them.
+3. **Write standard SQL by default, and use a dialect feature on purpose.** Then porting means changing a few known lines, not hunting.
+
+## Names and strings
+
+| | MySQL | PostgreSQL | SQLite | SQL Server |
+|---|---|---|---|---|
+| Text value | `'text'` (also `"text"` by default) | `'text'` | `'text'` | `'text'`, `N'text'` |
+| Quote a name | `` `order` `` (or `"order"` with ANSI_QUOTES) | `"order"` | `"order"` | `[order]` or `"order"` |
+| Unquoted names | case kept, table names case-sensitive on Linux | folded to lower case | case-insensitive | case-insensitive |
+
+**Single quotes for values, double quotes (or nothing) for names** is the portable rule. In PostgreSQL, `"Books"` and `books` are different tables: unquoted names are folded to lower case, quoted ones aren't. Use lower-case `snake_case` names and never quote them.
+
+## Types that differ
+
+| | MySQL | PostgreSQL | SQLite |
+|---|---|---|---|
+| Boolean | `BOOLEAN` = `TINYINT(1)`; `TRUE` is 1 | real `boolean` | integers 0 and 1 |
+| Auto id | `AUTO_INCREMENT` | `GENERATED … AS IDENTITY`, `SERIAL` | `INTEGER PRIMARY KEY` |
+| Long text | `TEXT`, `MEDIUMTEXT`, `LONGTEXT` | `text` | `TEXT` |
+| Date and time | `DATETIME`, `TIMESTAMP` | `timestamp`, `timestamptz` | text, number or real |
+| UUID | `BINARY(16)`, `CHAR(36)` | `uuid` | text or blob |
+| JSON | `JSON` | `json`, `jsonb` | text with JSON functions |
+| Arrays | no | `integer[]`, `text[]` | no |
+
+## Functions that differ
+
+| Task | MySQL | PostgreSQL | SQLite |
+|---|---|---|---|
+| Join strings | `CONCAT(a, b)` | `a \|\| b` | `a \|\| b` |
+| If NULL | `IFNULL(a, b)` / `COALESCE` | `COALESCE` | `IFNULL` / `COALESCE` |
+| Today | `CURDATE()` | `CURRENT_DATE` | `date('now')` |
+| Add days | `DATE_ADD(d, INTERVAL 7 DAY)` | `d + INTERVAL '7 days'` | `date(d, '+7 days')` |
+| Group into a string | `GROUP_CONCAT(x SEPARATOR ',')` | `string_agg(x, ',')` | `group_concat(x, ',')` |
+| Random row | `ORDER BY RAND()` | `ORDER BY random()` | `ORDER BY random()` |
+| Case-insensitive LIKE | `LIKE` (usually) | `ILIKE` | `LIKE` (ASCII) |
+
+`CURRENT_DATE`, `CURRENT_TIMESTAMP`, `COALESCE`, `CAST`, `CASE`, `SUBSTRING`, `UPPER` and `LOWER` work in all of them. Prefer those.
+
+## Statements that differ
+
+| Task | MySQL | PostgreSQL / SQLite |
+|---|---|---|
+| First N rows | `LIMIT n` | `LIMIT n` (standard: `FETCH FIRST n ROWS ONLY`) |
+| Upsert | `ON DUPLICATE KEY UPDATE` | `ON CONFLICT (key) DO UPDATE` |
+| Ignore duplicates | `INSERT IGNORE` | `ON CONFLICT DO NOTHING` |
+| Return changed rows | (no; MariaDB has RETURNING) | `RETURNING` |
+| Update from a join | `UPDATE a JOIN b … SET` | `UPDATE a SET … FROM b WHERE` |
+| Full outer join | not supported | `FULL JOIN` |
+| Schema changes in a transaction | commit immediately | transactional |
+
+## Case sensitivity and collations
+
+A **collation** is the set of rules for comparing and sorting text: whether `'a' = 'A'`, whether `'é' = 'e'`, and where Bangla or Japanese letters sort.
+
+- **MySQL**'s default collation in 8.0, `utf8mb4_0900_ai_ci`, is **a**ccent-**i**nsensitive and **c**ase-**i**nsensitive: `'Sam' = 'sam'` and `'García' = 'Garcia'` are both true. A `UNIQUE` email column then treats `A@x.com` and `a@x.com` as duplicates (usually what you want).
+- **PostgreSQL** compares case-sensitively by default. Use `LOWER(email) = LOWER(:input)` with an index on `LOWER(email)`, the `citext` type, or a nondeterministic ICU collation.
+- **SQLite** is case-sensitive for `=` unless a column is declared `COLLATE NOCASE`, but `LIKE` ignores case for English letters.
+
+Sorting by language rules needs the right collation, such as `COLLATE "bn-BD-x-icu"` in PostgreSQL or a `utf8mb4_bn_0900_ai_ci`-style collation in MySQL where available.
+
+## Time zones
+
+- Store instants in UTC: PostgreSQL `timestamptz`, MySQL `TIMESTAMP` (converted using the session time zone) or `DATETIME` holding UTC values by convention.
+- Convert for display at the edges: `AT TIME ZONE 'Asia/Dhaka'` in PostgreSQL, `CONVERT_TZ(t, '+00:00', '+06:00')` in MySQL (named zones need the time zone tables loaded).
+- Dates without times (`DATE`) have no zone. A loan "on 1 December" is a date, not an instant.
+
+<Callout kind="tip" title="Habits that keep SQL portable">
+
+- Single quotes for values; lower-case unquoted names.
+- `COALESCE`, `CASE`, `CAST`, `CURRENT_DATE`, `||`-free string building where possible.
+- Half-open date ranges with ISO literals: `>= '2026-11-01' AND < '2026-12-01'`.
+- Explicit `ORDER BY` with a unique tie-breaker, and explicit `NULLS FIRST/LAST` handling.
+- Keep dialect-specific SQL in one place (a migration, a repository function), clearly marked.
+
+</Callout>
+
+## Try it
+
+These queries are written to run unchanged in MySQL 8, PostgreSQL and SQLite. Run them here, then on your own servers from **Basics 6**.
+
+<Sql title="Portable SQL" sql={`SELECT m.name,
+       COALESCE(MAX(l.loaned), 'never') AS latest_loan,
+       COUNT(l.id) AS loans,
+       CASE WHEN COUNT(l.id) >= 3 THEN 'regular' ELSE 'occasional' END AS kind
+FROM members m
+LEFT JOIN loans l ON l.member_id = m.id
+GROUP BY m.id, m.name
+ORDER BY loans DESC, m.name;`} />
+
+(In PostgreSQL with real `date` columns, `COALESCE(MAX(l.loaned), 'never')` mixes a date with text and fails; write `COALESCE(CAST(MAX(l.loaned) AS VARCHAR(10)), 'never')`. Dialects bite in exactly these spots.)
+
+## Challenges
+
+<SqlCh ask="Write a portable query that lists each genre with its titles joined into one comma-separated string. (SQLite: group_concat(title, ', ').) Return genre and the string." sol={`SELECT genre, group_concat(title, ', ') FROM books GROUP BY genre;`} start={`SELECT genre, title FROM books;`} />
+
+<SqlCh ask="Find members whose name contains 'rahman' in any letter case, without relying on the database's case rules (use LOWER). Return their names." sol={`SELECT name FROM members WHERE LOWER(name) LIKE '%rahman%';`} start={`SELECT name FROM members WHERE name = 'rahman';`} />
+
+<SqlCh ask="List every loan's id and loan date with a column due giving the date 21 days later, using SQLite's date function. Then, in a comment, write the MySQL and PostgreSQL versions." sol={`SELECT id, loaned, date(loaned, '+21 days') AS due FROM loans;`} start={`SELECT id, loaned FROM loans;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["In PostgreSQL, you created a table as CREATE TABLE \"Books\" (…). What does SELECT * FROM Books do?", ["Finds the table", "Fails: unquoted Books is folded to books, which doesn't exist", "Finds it in any case", "Creates a new table"], 1, "Quoted names keep their case; unquoted names are lower-cased. Avoid quoting names."],
+  ["Which works the same in MySQL, PostgreSQL and SQLite?", ["CONCAT_WS", "COALESCE", "IFNULL", "GROUP_CONCAT"], 1, "COALESCE is standard SQL and works everywhere; the others are vendor-specific (SQLite has IFNULL and group_concat, PostgreSQL has neither)."],
+  ["With MySQL's default collation, is 'Sam' = 'sam'?", ["Yes", "No", "Only with BINARY", "Only in LIKE"], 0, "utf8mb4_0900_ai_ci is case- and accent-insensitive, so they compare equal."],
+  ["Which is the portable way to write a string value?", ["\"Dhaka\"", "'Dhaka'", "`Dhaka`", "[Dhaka]"], 1, "Single quotes are standard. Double quotes mean names in PostgreSQL and standard SQL."],
+  ["How should you store the moment a loan was created?", ["As local time text", "As a UTC instant (timestamptz / TIMESTAMP), converted for display", "As a Unix number only", "As two columns, date and time"], 1, "Instants in UTC avoid daylight-saving and travel surprises; convert to local time when you show them."],
+]} />
+
+## Exercises
+
+### 1. Port these lines
+
+Translate from MySQL to PostgreSQL: (a) ``SELECT `name` FROM `members` LIMIT 5, 10;`` (b) `SELECT IFNULL(returned, CURDATE()) FROM loans;` (c) `INSERT INTO tags (tag) VALUES ('x') ON DUPLICATE KEY UPDATE tag = tag;` (d) `SELECT GROUP_CONCAT(title SEPARATOR '; ') FROM books;`
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT name FROM members LIMIT 10 OFFSET 5;                 -- MySQL's LIMIT 5, 10 means skip 5, take 10
+SELECT COALESCE(returned, CURRENT_DATE) FROM loans;
+INSERT INTO tags (tag) VALUES ('x') ON CONFLICT (tag) DO NOTHING;
+SELECT string_agg(title, '; ') FROM books;
+```
+
+</details>
+
+### 2. The case of the duplicate emails
+
+An app moves from MySQL to PostgreSQL. A UNIQUE email column that never had duplicates in MySQL now accepts `Sam@x.com` and `sam@x.com`. Why, and what's the fix?
+
+<details>
+<summary>Show the answer</summary>
+
+MySQL's case-insensitive collation treated them as equal, so UNIQUE refused the second. PostgreSQL compares case-sensitively. Fix: lower-case emails on the way in, and add `CREATE UNIQUE INDEX ON members (LOWER(email))` (or use the `citext` type).
+
+</details>
+
+### 3. Booleans
+
+A MySQL table has `active TINYINT(1)` with values 0 and 1, and queries like `WHERE active = 1`. What changes when it becomes PostgreSQL `boolean`?
+
+<details>
+<summary>Show the answer</summary>
+
+PostgreSQL won't compare a boolean with the integer 1: write `WHERE active` or `WHERE active = true`. Inserts must use `true`/`false` (or `'t'`/`'f'`), and `SUM(active)` needs `SUM(CASE WHEN active THEN 1 ELSE 0 END)` or `COUNT(*) FILTER (WHERE active)`.
+
+</details>
+
+## Build: port a schema and ten queries
+
+Take your `schema.sql` from **SQL 9** and ten queries from `library.sql`. Write them for MySQL, run them, then port them to PostgreSQL. Keep a list of every change you had to make, grouped by the tables in this lesson. That list is your personal porting checklist.

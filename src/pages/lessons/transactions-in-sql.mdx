@@ -1,0 +1,231 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Transactions in SQL"
+track: s
+module: s12
+meta: "about 55 minutes · MySQL and PostgreSQL side by side · live playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Basics 7 explained why transactions matter. Now write them for real: BEGIN, COMMIT and ROLLBACK, savepoints for partial undo, what autocommit does, and the four isolation levels with the surprises each one allows. Then solve the classic: two people trying to borrow the last copy of a book at the same moment, so it can never be lent twice."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="s12-locks" wide caption="Two librarians reach for book 7, which has one copy left. Session A locks the row with SELECT … FOR UPDATE. Session B's lock request waits until A commits, then sees zero copies and gives up. Without the lock, both would read 1 and both would lend it." />
+
+Three ideas carry this lesson:
+
+1. **A transaction is BEGIN, changes, then COMMIT or ROLLBACK.** Everything in between succeeds or fails together.
+2. **Isolation levels trade safety for speed.** The default levels allow some anomalies; you need to know which.
+3. **Check-then-act needs protection.** "Read a value, decide, write" is only safe if nobody can change the value in between: lock it, or fold the check into the write.
+
+## The commands
+
+```sql
+BEGIN;                      -- MySQL also: START TRANSACTION
+UPDATE books SET copies = copies - 1 WHERE id = 7;
+INSERT INTO loans (book_id, member_id, loaned) VALUES (7, 6, '2026-12-22');
+COMMIT;                     -- or ROLLBACK;
+```
+
+### Savepoints
+
+A savepoint marks a point inside a transaction that you can roll back to without losing everything:
+
+```sql
+BEGIN;
+INSERT INTO members (name) VALUES ('Mitu Akter');
+SAVEPOINT before_loans;
+INSERT INTO loans (book_id, member_id, loaned) VALUES (999, 7, '2026-12-22');  -- fails
+ROLLBACK TO SAVEPOINT before_loans;   -- undo just the loan attempt
+COMMIT;                               -- Mitu is kept
+```
+
+Libraries use savepoints to implement "nested" transactions.
+
+### Autocommit and errors
+
+With autocommit on (the default in mysql, psql and most drivers), each statement outside BEGIN … COMMIT commits on its own. Inside a transaction, the databases differ after an error:
+
+- **PostgreSQL** marks the whole transaction failed: every later statement errors with "current transaction is aborted" until you ROLLBACK (or roll back to a savepoint).
+- **MySQL** and **SQLite** undo only the failed statement and let you carry on; it's up to you to roll back.
+
+In application code, use your library's transaction helper: it commits if the block succeeds and rolls back if anything throws.
+
+### What can't be rolled back
+
+In MySQL, schema changes (`CREATE`, `ALTER`, `DROP`) commit the current transaction immediately, before they run. In PostgreSQL and SQLite, most schema changes are transactional, which makes migrations safer (**Practice 4**).
+
+## Isolation levels
+
+When transactions run at the same time, these anomalies are possible:
+
+| Anomaly | What happens |
+|---|---|
+| **Dirty read** | You see another transaction's changes before it commits, and it later rolls back |
+| **Non-repeatable read** | You read a row twice and get different values, because someone committed in between |
+| **Phantom** | You run the same query twice and new rows appear that match it |
+| **Lost update** | Two transactions read a value, both write a new one, and one write is lost |
+| **Write skew** | Two transactions each check a rule, each change a different row, and together break the rule |
+
+The SQL standard defines four levels; real databases behave a little differently:
+
+| Level | Dirty read | Non-repeatable | Phantom | Default in |
+|---|---|---|---|---|
+| READ UNCOMMITTED | possible (not in PostgreSQL) | possible | possible | |
+| READ COMMITTED | no | possible | possible | PostgreSQL, SQL Server, Oracle |
+| REPEATABLE READ | no | no | possible in the standard; not in PostgreSQL | MySQL (InnoDB) |
+| SERIALIZABLE | no | no | no | SQLite (effectively) |
+
+```sql
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;   -- before the first statement, in both
+```
+
+At SERIALIZABLE, the database guarantees the result is as if transactions ran one at a time. PostgreSQL does this by detecting dangerous patterns and failing one transaction with a "could not serialize access" error, so the app must **retry**. **Core 10** and **Core 11** explain how each level is built from locks and row versions.
+
+## Two people, one last copy
+
+The naive checkout:
+
+```sql
+BEGIN;
+SELECT copies FROM books WHERE id = 7;     -- app sees 1
+-- app decides: there's a copy, lend it
+UPDATE books SET copies = 0 WHERE id = 7;  -- writes the value it computed
+INSERT INTO loans …;
+COMMIT;
+```
+
+At READ COMMITTED or REPEATABLE READ, two sessions can both read 1 and both lend the book. Three correct fixes:
+
+**1. Fold the check into the write.** The database locks the row while it updates it, so the second session waits, then re-checks `copies > 0` against the committed value:
+
+```sql
+UPDATE books SET copies = copies - 1 WHERE id = 7 AND copies > 0;
+-- rows affected = 1: you got it; 0: none left, ROLLBACK
+```
+
+**2. Lock the row while you read it** with `SELECT … FOR UPDATE` (MySQL and PostgreSQL). Other sessions trying to lock or change it wait until you commit:
+
+```sql
+BEGIN;
+SELECT copies FROM books WHERE id = 7 FOR UPDATE;
+-- decide, then UPDATE and INSERT
+COMMIT;
+```
+
+`FOR UPDATE SKIP LOCKED` skips rows other sessions hold, which turns a table into a job queue. `NOWAIT` errors instead of waiting.
+
+**3. Run at SERIALIZABLE** and retry on serialization errors.
+
+A constraint can also act as the final guard: `CHECK (copies >= 0)` makes it impossible to go below zero whatever the code does.
+
+<Callout kind="warn" title="Deadlocks">
+If session A locks row 1 then wants row 2, while B locks row 2 then wants row 1, both wait forever. Databases detect this and kill one transaction with a deadlock error. Avoid it by touching rows in a consistent order (say, by id), keeping transactions short, and retrying when it happens.
+</Callout>
+
+## Try it
+
+SQLite in the browser has one connection, so it can't show two sessions racing, but everything else works. This script lends book 16 (one copy) to two members in turn. The second attempt finds no copy and is rolled back.
+
+<Sql title="Lending the last copy" sql={`BEGIN;
+UPDATE books SET copies = copies - 1 WHERE id = 16 AND copies > 0;
+SELECT changes() AS got_it;          -- 1: lend it
+INSERT INTO loans (book_id, member_id, loaned) VALUES (16, 6, '2026-12-22');
+COMMIT;
+
+BEGIN;
+UPDATE books SET copies = copies - 1 WHERE id = 16 AND copies > 0;
+SELECT changes() AS got_it;          -- 0: none left
+ROLLBACK;
+
+SELECT id, title, copies FROM books WHERE id = 16;`} />
+
+`changes()` is SQLite's "rows affected by the last statement". Your database library gives the same number after every UPDATE. Try the savepoint example from above too.
+
+## Challenges
+
+<SqlCh ask="Lend book 7 to member 6 on '2026-12-22' safely: in one transaction, take a copy only if one is left, then record the loan. The check shows book 7's copies and member 6's loans." sol={`BEGIN;
+UPDATE books SET copies = copies - 1 WHERE id = 7 AND copies > 0;
+INSERT INTO loans (book_id, member_id, loaned) VALUES (7, 6, '2026-12-22');
+COMMIT;`} check={`SELECT (SELECT copies FROM books WHERE id = 7) AS copies, (SELECT COUNT(*) FROM loans WHERE member_id = 6) AS sams_loans;`} start={`BEGIN;
+
+COMMIT;`} />
+
+<SqlCh ask="In one transaction: add member 'Mitu Akter', set a savepoint, add member 'Test Entry', roll back to the savepoint so only the test entry is undone, and commit. The check lists the members' names." sol={`BEGIN;
+INSERT INTO members (name) VALUES ('Mitu Akter');
+SAVEPOINT s1;
+INSERT INTO members (name) VALUES ('Test Entry');
+ROLLBACK TO SAVEPOINT s1;
+COMMIT;`} check={`SELECT name FROM members ORDER BY id;`} start={`BEGIN;
+INSERT INTO members (name) VALUES ('Mitu Akter');
+SAVEPOINT s1;
+INSERT INTO members (name) VALUES ('Test Entry');
+-- undo back to s1 here
+COMMIT;`} />
+
+<SqlCh ask="Start a transaction, delete every loan, then change your mind and undo it all. The check counts loans." sol={`BEGIN;
+DELETE FROM loans;
+ROLLBACK;`} check={`SELECT COUNT(*) FROM loans;`} start={`BEGIN;
+DELETE FROM loans;
+COMMIT;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["In PostgreSQL, a statement inside a transaction fails. What happens to the following statements?", ["They run normally", "They fail with 'current transaction is aborted' until you roll back", "They are queued", "The transaction commits"], 1, "PostgreSQL won't continue a transaction after an error; roll back (or to a savepoint) first. MySQL and SQLite let you continue."],
+  ["Which isolation level is MySQL InnoDB's default?", ["READ UNCOMMITTED", "READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"], 2, "InnoDB defaults to REPEATABLE READ; PostgreSQL defaults to READ COMMITTED."],
+  ["Two sessions read copies = 1, both set copies = 0 and both insert a loan. What is this anomaly?", ["Dirty read", "Phantom", "Lost update", "Deadlock"], 2, "Both wrote a value computed from the same old read; one update overwrote the other's effect."],
+  ["What does SELECT … FOR UPDATE do?", ["Updates the rows", "Locks the selected rows until the transaction ends", "Selects only updated rows", "Turns off autocommit"], 1, "Other sessions that try to lock or change those rows wait until you commit or roll back."],
+  ["At SERIALIZABLE in PostgreSQL, what must your app be ready for?", ["Slower SELECTs only", "Serialization failures that need the transaction retried", "Dirty reads", "Lost data"], 1, "PostgreSQL aborts a transaction that would break serializability; the app retries it."],
+]} />
+
+## Exercises
+
+### 1. Name the anomaly
+
+(a) A report sums account balances while a transfer commits halfway through the scan and counts the money twice. (b) Two doctors each check "at least one other doctor is on call", and both go off call. (c) You read a loan's returned date, read it again a second later, and it has changed.
+
+<details>
+<summary>Show the answer</summary>
+
+(a) A non-repeatable read across rows (an inconsistent snapshot); REPEATABLE READ or a snapshot fixes it. (b) Write skew; only SERIALIZABLE (or an explicit lock on the rows being checked) prevents it. (c) A non-repeatable read.
+
+</details>
+
+### 2. Fix the checkout
+
+Rewrite this app logic so it can't lend a copy twice: "read copies; if > 0, write copies - 1 and insert a loan".
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+BEGIN;
+UPDATE books SET copies = copies - 1 WHERE id = :book AND copies > 0;
+-- if rows affected = 0: ROLLBACK and tell the user it's gone
+INSERT INTO loans (book_id, member_id, loaned) VALUES (:book, :member, CURRENT_DATE);
+COMMIT;
+```
+
+Or `SELECT copies … FOR UPDATE`, then decide and write, then commit. Add `CHECK (copies >= 0)` as a safety net.
+
+</details>
+
+### 3. Avoid the deadlock
+
+Transfers between accounts lock both rows. Two transfers run at once: A→B and B→A. How can they deadlock, and how do you prevent it?
+
+<details>
+<summary>Show the answer</summary>
+
+Transfer 1 locks A and waits for B; transfer 2 locks B and waits for A. Lock the two accounts in a fixed order, such as lower id first, whichever direction money moves: `SELECT … WHERE id IN (a, b) ORDER BY id FOR UPDATE`. And retry when the database reports a deadlock anyway.
+
+</details>
+
+## Build: a checkout that can't lend the same copy twice
+
+On your own MySQL or PostgreSQL, open two terminals. Set book 7 to one copy. In both, run the naive checkout step by step (read, pause, write) and watch it lend twice. Then repeat with each of the three fixes, and with `CHECK (copies >= 0)`. Write down what each terminal saw and which statement waited.

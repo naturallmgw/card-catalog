@@ -1,0 +1,242 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Views and CTEs"
+track: s
+module: s13
+meta: "about 50 minutes · works in MySQL 8, PostgreSQL and SQLite · live playground · 4 challenges · 5-question quiz · 3 exercises"
+lede: "Long queries get hard to read, and the same joins get written again and again. Views give a saved query a name, and WITH clauses (common table expressions) break one big query into named steps. Then meet recursive CTEs, which walk trees and graphs: a category tree, a staff org chart, a chain of anything that points at its own kind."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const TREES = `CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT NOT NULL, role TEXT, boss INTEGER REFERENCES staff(id));
+INSERT INTO staff VALUES (1,'Rina','Head librarian',NULL),(2,'Kabir','Lending',1),(3,'Lina','Collections',1),
+ (4,'Omar','Front desk',2),(5,'Sara','Front desk',2),(6,'Tom','Cataloguer',3),(7,'Priya','Weekend desk',4);
+CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT NOT NULL, parent INTEGER REFERENCES categories(id));
+INSERT INTO categories VALUES (1,'All books',NULL),(2,'Fiction',1),(3,'Non-fiction',1),(4,'Science fiction',2),
+ (5,'Fantasy',2),(6,'Poetry',1),(7,'History',3),(8,'Space opera',4),(9,'Cyberpunk',4);`;
+
+## The picture
+
+<Fig name="s13-tree" wide caption="A recursive CTE walks a tree one level at a time. The anchor finds the starting rows (the head librarian). The recursive part joins the rows found last round to their children. It stops when a round finds nothing new." />
+
+Three ideas carry this lesson:
+
+1. **A view is a named, saved query.** You query it like a table; the database runs the query underneath each time.
+2. **A CTE names a step inside one query.** `WITH x AS (…)` makes long queries read top to bottom, like a recipe.
+3. **A recursive CTE repeats a step until it stops finding rows.** That walks trees and graphs of any depth with plain SQL.
+
+## Views
+
+```sql
+CREATE VIEW loan_details AS
+SELECT l.id, m.name AS member, b.title, l.loaned, l.returned
+FROM loans l
+JOIN members m ON m.id = l.member_id
+JOIN books b   ON b.id = l.book_id;
+
+SELECT * FROM loan_details WHERE returned IS NULL;
+DROP VIEW loan_details;
+```
+
+Why use views:
+
+- **Reuse**: the joins are written once.
+- **Simplicity**: reports and less experienced users query a clean shape.
+- **Security**: grant access to a view that hides sensitive columns, not to the table (**Design 3**).
+- **A stable interface**: rename a table, update the view, and old queries keep working.
+
+A view stores no data. Querying it runs its query, and the optimiser merges your WHERE into it, so a view is usually exactly as fast as writing the query out. Simple views (one table, no grouping) can even be updated through.
+
+### Materialised views
+
+A **materialised view** stores the result, like a cached table:
+
+```sql
+-- PostgreSQL
+CREATE MATERIALIZED VIEW loans_per_genre AS
+SELECT b.genre, COUNT(*) AS loans FROM loans l JOIN books b ON b.id = l.book_id GROUP BY b.genre;
+
+REFRESH MATERIALIZED VIEW loans_per_genre;   -- recompute when you choose
+```
+
+Reading it is instant; the data is as fresh as the last refresh. MySQL and SQLite don't have them; people build the same thing with a table that a scheduled job or trigger refills.
+
+## Common table expressions (WITH)
+
+```sql
+WITH per_member AS (
+  SELECT member_id, COUNT(*) AS n FROM loans GROUP BY member_id
+),
+busy AS (
+  SELECT member_id FROM per_member WHERE n >= 3
+)
+SELECT m.name FROM members m JOIN busy ON busy.member_id = m.id;
+```
+
+- Each CTE is like a view that exists only for this query.
+- Later CTEs can use earlier ones; the final SELECT uses any of them.
+- They replace nested derived tables with steps you can read in order.
+
+MySQL supports CTEs from 8.0. In older PostgreSQL (before 12), a CTE was always computed separately (an "optimisation fence"); now the planner can merge it into the main query unless you write `AS MATERIALIZED`.
+
+## Recursive CTEs
+
+A recursive CTE has two parts joined by `UNION ALL`:
+
+```sql
+WITH RECURSIVE chain AS (
+  -- anchor: where to start
+  SELECT id, name, boss, 0 AS depth FROM staff WHERE boss IS NULL
+  UNION ALL
+  -- recursive step: rows whose boss was found last round
+  SELECT s.id, s.name, s.boss, c.depth + 1
+  FROM staff s JOIN chain c ON s.boss = c.id
+)
+SELECT * FROM chain ORDER BY depth, name;
+```
+
+1. The anchor runs once.
+2. The recursive part runs with `chain` meaning *the rows produced in the previous round*.
+3. It repeats until a round produces no rows, then returns them all.
+
+### Paths and safety
+
+Build a readable path as you go:
+
+```sql
+SELECT id, name, name AS path FROM categories WHERE parent IS NULL
+UNION ALL
+SELECT c.id, c.name, t.path || ' > ' || c.name FROM categories c JOIN tree t ON c.parent = t.id
+```
+
+If the data has a cycle (A's parent is B, B's parent is A), recursion never ends. Guard against it with a depth limit (`WHERE c.depth < 20`) or by tracking visited ids. PostgreSQL 14 adds a `CYCLE` clause that does this for you.
+
+Recursive CTEs can walk upwards too: from one employee to the head librarian, joining on `c.boss = s.id` instead.
+
+<Callout kind="tip" title="Generating rows">
+A recursive CTE with no table at all is a number or date generator: <code>WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i &lt; 31) SELECT date('2026-12-01', '+' || (i - 1) || ' days') FROM n</code> lists every day of December, handy for "loans per day, including days with none". PostgreSQL has <code>generate_series</code> for this.
+</Callout>
+
+## Try it
+
+The playground adds a `staff` table (each row points at its boss) and a `categories` tree.
+
+<Sql title="Walking a tree" setup={TREES} sql={`WITH RECURSIVE chain AS (
+  SELECT id, name, role, 0 AS depth, name AS path
+  FROM staff WHERE boss IS NULL
+  UNION ALL
+  SELECT s.id, s.name, s.role, c.depth + 1, c.path || ' > ' || s.name
+  FROM staff s JOIN chain c ON s.boss = c.id
+)
+SELECT depth, name, role, path FROM chain ORDER BY path;`} />
+
+Then try: the same walk on `categories`; walking *up* from Priya to Rina; counting how many people report (directly or not) to Kabir.
+
+## Challenges
+
+<SqlCh ask="Create a view out_now listing the title and member name of every book still out. The check selects from the view." sol={`CREATE VIEW out_now AS
+SELECT b.title, m.name FROM loans l
+JOIN books b ON b.id = l.book_id JOIN members m ON m.id = l.member_id
+WHERE l.returned IS NULL;`} check={`SELECT * FROM out_now;`} start={`CREATE VIEW out_now AS
+SELECT ...;`} />
+
+<SqlCh ask="Using a WITH clause, find the genres whose number of loans is above the average number of loans per genre. Return the genre and its loans." sol={`WITH per_genre AS (
+  SELECT b.genre, COUNT(*) AS loans FROM loans l JOIN books b ON b.id = l.book_id GROUP BY b.genre
+)
+SELECT genre, loans FROM per_genre WHERE loans > (SELECT AVG(loans) FROM per_genre);`} start={`WITH per_genre AS (
+  SELECT b.genre, COUNT(*) AS loans FROM loans l JOIN books b ON b.id = l.book_id GROUP BY b.genre
+)
+SELECT * FROM per_genre;`} />
+
+<SqlCh setup={TREES} ask="List every category under 'Fiction' (id 2), at any depth, but not Fiction itself. Return the names." sol={`WITH RECURSIVE sub AS (
+  SELECT id, name FROM categories WHERE parent = 2
+  UNION ALL
+  SELECT c.id, c.name FROM categories c JOIN sub ON c.parent = sub.id
+)
+SELECT name FROM sub;`} start={`SELECT name FROM categories WHERE parent = 2;`} />
+
+<SqlCh setup={TREES} ask="Walk up from Priya (id 7) to the top: list the names of Priya and every boss above her." sol={`WITH RECURSIVE up AS (
+  SELECT id, name, boss FROM staff WHERE id = 7
+  UNION ALL
+  SELECT s.id, s.name, s.boss FROM staff s JOIN up ON s.id = up.boss
+)
+SELECT name FROM up;`} start={`WITH RECURSIVE up AS (
+  SELECT id, name, boss FROM staff WHERE id = 7
+  UNION ALL
+  SELECT ...
+)
+SELECT name FROM up;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Does a normal view store its rows?", ["Yes, always", "No: it stores the query and runs it each time", "Only in MySQL", "Only the first time"], 1, "A view is a saved query. A materialised view (PostgreSQL) stores results."],
+  ["In WITH a AS (…), b AS (…) SELECT …, can b use a?", ["No", "Yes, later CTEs can use earlier ones", "Only if a is recursive", "Only in PostgreSQL"], 1, "CTEs are defined in order and each can refer to those before it."],
+  ["In a recursive CTE, what does the recursive part see when it refers to the CTE's own name?", ["Every row found so far", "The rows produced in the previous round", "The anchor only", "Nothing"], 1, "Each round works from the rows the previous round produced, until a round produces none."],
+  ["Your category data accidentally contains a cycle. What happens to a recursive walk without a guard?", ["It stops at the cycle", "It loops forever (or until a limit is hit)", "It returns an error immediately", "It skips the cycle"], 1, "Each round keeps finding rows. Add a depth limit or track visited ids."],
+  ["Why might you GRANT access to a view instead of a table?", ["Views are faster", "The view can hide columns or rows the user shouldn't see", "Tables can't be granted", "Views can't be changed"], 1, "A view that leaves out salaries, say, lets people query the rest without seeing them."],
+]} />
+
+## Exercises
+
+### 1. Rewrite with WITH
+
+Rewrite this with a CTE: `SELECT AVG(n) FROM (SELECT member_id, COUNT(*) AS n FROM loans GROUP BY member_id) t;`
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+WITH per_member AS (SELECT member_id, COUNT(*) AS n FROM loans GROUP BY member_id)
+SELECT AVG(n) FROM per_member;
+```
+
+</details>
+
+### 2. Team sizes
+
+For each staff member, count how many people are below them at any depth. (Hint: walk down from every person, keeping the starting person's id.)
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+WITH RECURSIVE below AS (
+  SELECT id AS top, id FROM staff
+  UNION ALL
+  SELECT b.top, s.id FROM staff s JOIN below b ON s.boss = b.id
+)
+SELECT st.name, COUNT(*) - 1 AS team
+FROM below b JOIN staff st ON st.id = b.top
+GROUP BY st.id, st.name ORDER BY team DESC;
+```
+
+Rina 6, Kabir 3, Lina 1, Omar 1, the rest 0. (Subtract 1 so people don't count themselves.)
+
+</details>
+
+### 3. Every day of the month
+
+Using a recursive CTE as a date generator and a LEFT JOIN, list every day of November 2026 with the number of loans that started that day, including zeros.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+WITH RECURSIVE d(day) AS (
+  SELECT '2026-11-01' UNION ALL SELECT date(day, '+1 day') FROM d WHERE day < '2026-11-30'
+)
+SELECT d.day, COUNT(l.id) AS loans
+FROM d LEFT JOIN loans l ON l.loaned = d.day
+GROUP BY d.day ORDER BY d.day;
+```
+
+</details>
+
+## Build: a category tree and a staff org chart
+
+Using the playground's two tables, write: an indented org chart (use `substr('            ', 1, depth * 2) || name`); every category's full path; the depth of the deepest category; and the chain from any person up to the head. Then add a cycle on purpose (`UPDATE staff SET boss = 7 WHERE id = 1`) and add a depth guard that keeps the walk finite.
