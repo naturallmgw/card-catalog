@@ -40,8 +40,9 @@ const ver = Date.now().toString(36);
 <footer class="site"><div class="wrap">
   <p class="fbrand">Card Catalog <span class="wt">(working title)</span></p>
   <p>{ALL.filter((m) => m.lesson).length === ALL.length ? `All ${ALL.length} cards have a full lesson, each with a figure, runnable examples, challenges, a quiz and exercises.` : `${ALL.filter((m) => m.lesson).length} of the ${ALL.length} cards have a full lesson so far. Every other card says what its lesson will cover and what you'll build.`}</p>
-  <p>Your progress is saved in this browser only. The playgrounds run entirely in your browser: SQLite compiled to WebAssembly for SQL, the Mingo library for MongoDB queries, a small Redis simulation written for this site, and JavaScript labs in a sandboxed worker.</p>
+  <p>Your progress is saved in this browser. <a href="/">Make a free NLM Learn account</a> to keep it on any device and see all five courses in one place. The playgrounds run entirely in your browser: SQLite compiled to WebAssembly for SQL, the Mingo library for MongoDB queries, a small Redis simulation written for this site, and JavaScript labs in a sandboxed worker.</p>
 </div></footer>
 <script>import '../scripts/site.js';</script>
+<script type="module" src="/sync.js"></script>
 </body>
 </html>
