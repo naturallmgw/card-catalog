@@ -1,0 +1,247 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Subqueries"
+track: s
+module: s7
+meta: "about 50 minutes · works in MySQL, PostgreSQL and SQLite · live playground · 5 challenges · 5-question quiz · 3 exercises"
+lede: "A subquery is a query inside another query: a SELECT in brackets that supplies a value, a list, a yes-or-no answer or a whole table. Learn the four kinds, how a correlated subquery runs once per outer row, why EXISTS is usually the right way to ask 'is there any…?', and the NOT IN trap that makes a query silently return nothing."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="s7-sub" wide caption="Four shapes of subquery. What it returns decides where it can go: a single value anywhere a value can go, a one-column list after IN, a yes-or-no after EXISTS, and a whole table in FROM." />
+
+Three ideas carry this lesson:
+
+1. **A subquery is a query used as a value.** Put a SELECT in brackets and the outer query treats its result as a number, a list, a test or a table.
+2. **Correlated subqueries refer to the outer row.** They're conceptually run once per row of the outer query, which makes "for each X, is there a Y?" easy to write.
+3. **NOT IN and NULL don't mix.** If the list can contain a NULL, NOT IN returns nothing. Use NOT EXISTS.
+
+## Scalar subqueries: one value
+
+A subquery that returns exactly one row and one column can stand anywhere a value can:
+
+```sql
+-- Books newer than the average publication year
+SELECT title, year
+FROM books
+WHERE year > (SELECT AVG(year) FROM books);
+
+-- Each book with how far it is from the newest
+SELECT title, (SELECT MAX(year) FROM books) - year AS years_before_newest
+FROM books;
+```
+
+If a scalar subquery returns no rows, its value is NULL. If it returns more than one row, it's an error in MySQL and PostgreSQL (SQLite quietly uses the first).
+
+## IN with a list
+
+```sql
+-- Books that have been borrowed at least once
+SELECT title FROM books
+WHERE id IN (SELECT book_id FROM loans);
+```
+
+The subquery returns one column; `IN` checks whether each book's id appears in it. Duplicates in the list don't matter.
+
+## EXISTS: is there any?
+
+`EXISTS (subquery)` is true if the subquery returns at least one row. What it selects doesn't matter, so people write `SELECT 1`.
+
+```sql
+-- Members who have a book out right now
+SELECT name FROM members m
+WHERE EXISTS (
+  SELECT 1 FROM loans l
+  WHERE l.member_id = m.id AND l.returned IS NULL
+);
+```
+
+This subquery is **correlated**: it mentions `m.id`, a column of the outer query. Read it as "for each member m, is there a loan of theirs that's still out?". The database is free to run it cleverly (as a join, usually), but thinking of it as once-per-row is the right mental model.
+
+EXISTS stops at the first matching row, and it's NULL-safe. It's the natural way to ask "is there any…?" and "is there no…?".
+
+## The NOT IN trap
+
+"Authors with no books in the library" looks like this:
+
+```sql
+SELECT name FROM authors
+WHERE id NOT IN (SELECT author_id FROM books);
+```
+
+It returns **nothing**, though Isaac Asimov has no books. Why? Beowulf's `author_id` is NULL, so the list is `(1, 1, 2, …, 9, NULL)`. For Asimov, `10 NOT IN (…, NULL)` means `10 <> 1 AND … AND 10 <> NULL`, and `10 <> NULL` is UNKNOWN, so the whole test is UNKNOWN and the row is dropped. Every row fails the same way.
+
+Two fixes:
+
+```sql
+-- Exclude NULLs from the list
+WHERE id NOT IN (SELECT author_id FROM books WHERE author_id IS NOT NULL)
+
+-- Better: NOT EXISTS is never fooled by NULLs
+SELECT name FROM authors a
+WHERE NOT EXISTS (SELECT 1 FROM books b WHERE b.author_id = a.id);
+```
+
+<Callout kind="warn" title="A rule worth keeping">
+Use <code>NOT EXISTS</code> for "has no matching rows". Use <code>NOT IN</code> only with a list you typed yourself, or a column declared <code>NOT NULL</code>.
+</Callout>
+
+## Derived tables: a query in FROM
+
+A subquery in `FROM` acts as a temporary table. It must have an alias:
+
+```sql
+SELECT genre, n
+FROM (
+  SELECT genre, COUNT(*) AS n FROM books GROUP BY genre
+) AS per_genre
+WHERE n > 1;
+```
+
+This is handy for aggregating an aggregate, such as the average number of loans per member:
+
+```sql
+SELECT AVG(n) FROM (SELECT member_id, COUNT(*) AS n FROM loans GROUP BY member_id) AS t;
+```
+
+**SQL 13** shows `WITH` (common table expressions), which say the same thing more readably.
+
+## Comparing with ANY and ALL
+
+`> ALL (subquery)` means greater than every value; `> ANY (…)` greater than at least one. They're rare in practice, because `> (SELECT MAX(…))` reads more clearly. (SQLite doesn't support ANY and ALL.)
+
+## Subquery or join?
+
+Many subqueries can be written as joins, and modern optimisers often turn one into the other. Choose for readability:
+
+- "Rows from A that have / don't have a match in B" reads best as `EXISTS` / `NOT EXISTS`. A join can multiply rows if B has several matches, which then needs DISTINCT.
+- "Columns from both A and B" needs a join.
+- "Compare with an aggregate" reads best as a scalar subquery or a derived table.
+
+## Relational division: "every"
+
+"Members who borrowed **every** book by Humayun Ahmed (author 7)" is the hardest classic. Turn "every" into a double negative: members for whom there is **no** book by author 7 that they have **not** borrowed.
+
+```sql
+SELECT m.name FROM members m
+WHERE NOT EXISTS (
+  SELECT 1 FROM books b
+  WHERE b.author_id = 7
+    AND NOT EXISTS (
+      SELECT 1 FROM loans l WHERE l.book_id = b.id AND l.member_id = m.id
+    )
+);
+```
+
+Or count: a member qualifies if the number of distinct author-7 books they borrowed equals the number of author-7 books.
+
+```sql
+SELECT m.name FROM members m JOIN loans l ON l.member_id = m.id JOIN books b ON b.id = l.book_id
+WHERE b.author_id = 7
+GROUP BY m.id, m.name
+HAVING COUNT(DISTINCT b.id) = (SELECT COUNT(*) FROM books WHERE author_id = 7);
+```
+
+Both return Ayesha Rahman, who has borrowed both of Humayun Ahmed's books.
+
+## Try it
+
+Run it as it is to see the trap, then change `NOT IN` to the `NOT EXISTS` version:
+
+<Sql title="The NOT IN trap" sql={`-- Authors with no books: should be Isaac Asimov
+SELECT name FROM authors
+WHERE id NOT IN (SELECT author_id FROM books);`} />
+
+## Challenges
+
+<SqlCh ask="List the titles of books that have never been borrowed." sol={`SELECT title FROM books b WHERE NOT EXISTS (SELECT 1 FROM loans l WHERE l.book_id = b.id);`} start={`SELECT title FROM books WHERE id NOT IN (SELECT ...);`} />
+
+<SqlCh ask="List the titles of books published after the average publication year." sol={`SELECT title FROM books WHERE year > (SELECT AVG(year) FROM books);`} start={`SELECT title FROM books WHERE year > ...;`} />
+
+<SqlCh ask="List the names of members who have a book out right now." sol={`SELECT name FROM members m WHERE EXISTS (SELECT 1 FROM loans l WHERE l.member_id = m.id AND l.returned IS NULL);`} start={`SELECT name FROM members m WHERE EXISTS (
+  SELECT 1 FROM loans l WHERE ...
+);`} />
+
+<SqlCh ask="List the names of authors with no books, using NOT EXISTS." sol={`SELECT name FROM authors a WHERE NOT EXISTS (SELECT 1 FROM books b WHERE b.author_id = a.id);`} start={`SELECT name FROM authors WHERE id NOT IN (SELECT author_id FROM books);`} />
+
+<SqlCh ask="What is the average number of loans per member, counting only members who have loans? Use a derived table." sol={`SELECT AVG(n) FROM (SELECT member_id, COUNT(*) AS n FROM loans GROUP BY member_id) AS t;`} start={`SELECT member_id, COUNT(*) AS n FROM loans GROUP BY member_id;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["A scalar subquery returns no rows. What value does it give?", ["0", "An empty string", "NULL", "An error"], 2, "No row means no value, which SQL represents as NULL."],
+  ["Why does id NOT IN (SELECT author_id FROM books) return nothing here?", ["NOT IN is not supported", "The list contains a NULL, so every NOT IN test is UNKNOWN", "author_id has duplicates", "books is empty"], 1, "x <> NULL is UNKNOWN, and NOT IN is a chain of <> joined with AND, so it can never be TRUE."],
+  ["What makes a subquery correlated?", ["It uses GROUP BY", "It refers to a column of the outer query", "It returns one row", "It is inside EXISTS"], 1, "A correlated subquery mentions the outer row, so its result can differ for each outer row."],
+  ["What does EXISTS (SELECT 1 FROM loans WHERE …) test?", ["Whether the subquery returns the value 1", "Whether the subquery returns at least one row", "Whether loans exists as a table", "Whether every row matches"], 1, "EXISTS only cares whether there's at least one row; the selected value is ignored."],
+  ["How do you usually express 'members who borrowed every book by author 7'?", ["IN", "A double NOT EXISTS, or a COUNT comparison", "UNION", "LIMIT 1"], 1, "'Every' becomes 'there is no book they haven't borrowed', or compare counts of distinct books."],
+]} />
+
+## Exercises
+
+### 1. Write it three ways
+
+"Members who have borrowed at least one science fiction book": write it with `IN`, with `EXISTS` and with a join.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT name FROM members WHERE id IN (
+  SELECT l.member_id FROM loans l JOIN books b ON b.id = l.book_id WHERE b.genre = 'Science fiction');
+
+SELECT name FROM members m WHERE EXISTS (
+  SELECT 1 FROM loans l JOIN books b ON b.id = l.book_id
+  WHERE l.member_id = m.id AND b.genre = 'Science fiction');
+
+SELECT DISTINCT m.name FROM members m
+JOIN loans l ON l.member_id = m.id JOIN books b ON b.id = l.book_id
+WHERE b.genre = 'Science fiction';
+```
+
+All give Tanvir Hasan and Nusrat Jahan. The join needs DISTINCT, because a member with two science fiction loans would appear twice.
+
+</details>
+
+### 2. Each member's latest loan
+
+List each member's name with the date of their most recent loan, using a correlated scalar subquery. What does Sam Lee get?
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT name, (SELECT MAX(loaned) FROM loans l WHERE l.member_id = m.id) AS latest
+FROM members m;
+```
+
+Sam gets NULL: no loans, so MAX over no rows is NULL.
+
+</details>
+
+### 3. Every book by an author
+
+Using the counting method, find members who have borrowed every book by Ursula K. Le Guin (author 4). Explain the result.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT m.name FROM members m JOIN loans l ON l.member_id = m.id JOIN books b ON b.id = l.book_id
+WHERE b.author_id = 4
+GROUP BY m.id, m.name
+HAVING COUNT(DISTINCT b.id) = (SELECT COUNT(*) FROM books WHERE author_id = 4);
+```
+
+No rows. Le Guin has three books here, and nobody has borrowed *The Dispossessed*, so nobody can have borrowed all three.
+
+</details>
+
+## Build: members who borrowed every book by one author
+
+Write the "every book by author X" query with double NOT EXISTS and with counting. Run both for each author with more than one book and record who qualifies. Then explain, in two sentences, why an author with zero books would make every member qualify in the NOT EXISTS version (and how you'd stop that).

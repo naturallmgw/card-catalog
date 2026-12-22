@@ -1,0 +1,192 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Your first query"
+track: s
+module: s1
+meta: "about 35 minutes · works in MySQL, PostgreSQL and SQLite · live playground · 5 challenges · 5-question quiz · 3 exercises"
+lede: "SELECT is the one statement you'll write more than all the others put together. Learn to pick columns, compute new ones, rename them with AS, remove duplicates with DISTINCT and write comments. Then learn the surprise at the heart of SQL: the order you write a query in is not the order it runs in, and that explains half the error messages you'll ever see."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="s1-order" wide caption="You write <code>SELECT</code> first, but the database does it almost last. It first finds the rows (<code>FROM</code>), filters them (<code>WHERE</code>), groups them, and only then works out the columns you asked for. Every clause in this drawer slots into this order." />
+
+Three ideas carry this lesson:
+
+1. **A query describes a result table.** `FROM` says where the rows come from; `SELECT` says which columns the result has.
+2. **Columns can be computed.** Anything that produces a value can be a column: arithmetic, functions, constants, each with a name you choose using `AS`.
+3. **Written order isn't running order.** That's why you can't use a `SELECT` alias in `WHERE`, and why `ORDER BY` can.
+
+## SELECT and FROM
+
+```sql
+SELECT title, year
+FROM books;
+```
+
+Read it as "from the books table, give me the title and year of every row". The result is itself a table: two columns, 17 rows.
+
+- `SELECT *` means every column. It's handy for exploring and a bad habit in application code: add a column later and every `SELECT *` silently returns more than the code expects.
+- SQL keywords aren't case-sensitive: `select`, `SELECT` and `Select` are the same. Writing keywords in capitals is a convention that makes queries easier to scan.
+- Statements end with a semicolon. Command-line tools need it; many libraries don't.
+- Whitespace and line breaks don't matter. Put each clause on its own line once a query gets longer than one line.
+
+## Computed columns and AS
+
+A column in `SELECT` can be any expression:
+
+```sql
+SELECT title,
+       2026 - year        AS age,
+       copies * 2         AS shelf_slots,
+       'Book'             AS kind,
+       UPPER(genre)       AS genre_upper
+FROM books;
+```
+
+`AS` gives the column a name (an **alias**). Without one you get a header like `2026 - year`. The word `AS` itself is optional (`2026 - year age` works), but writing it is clearer.
+
+If an alias has spaces or capitals you want to keep, quote it: `"Years old"` in PostgreSQL and SQLite, `` `Years old` `` or `"Years old"` in MySQL. Simpler to stick to `snake_case` names.
+
+Tables get aliases too, which matters once queries use several tables:
+
+```sql
+SELECT b.title, b.year FROM books AS b;   -- or: FROM books b
+```
+
+## DISTINCT
+
+`DISTINCT` removes duplicate rows from the result:
+
+```sql
+SELECT DISTINCT genre FROM books;          -- 5 genres, not 17 rows
+SELECT DISTINCT genre, copies FROM books;  -- distinct pairs
+```
+
+It applies to the whole row, not to the first column. `SELECT DISTINCT genre, copies` keeps every distinct *pair*.
+
+<Callout kind="warn" title="DISTINCT isn't a fix for a bad join">
+If a query returns duplicates you didn't expect, the cause is usually a join that multiplies rows (**SQL 6**). Adding DISTINCT hides the symptom and makes the query slower. Find the cause instead.
+</Callout>
+
+## Comments
+
+```sql
+-- a comment to the end of the line
+SELECT title /* a comment in the middle */ FROM books;
+```
+
+MySQL also accepts `#` comments and requires a space after `--`. Use comments to say *why* a query does something, not what it does.
+
+## How a query is read versus how it runs
+
+Here's a query with every clause you'll learn in this drawer:
+
+```sql
+SELECT genre, COUNT(*) AS n        -- 5
+FROM books                         -- 1
+WHERE year > 1900                  -- 2
+GROUP BY genre                     -- 3
+HAVING COUNT(*) > 1                -- 4
+ORDER BY n DESC                    -- 6
+LIMIT 3;                           -- 7
+```
+
+The numbers show the logical order the database works in. Consequences you'll meet:
+
+- `WHERE n > 1` fails in MySQL and PostgreSQL ("unknown column n"), because `n` doesn't exist yet when `WHERE` runs. Use `HAVING COUNT(*) > 1` or repeat the expression.
+- `ORDER BY n` works everywhere, because sorting happens after `SELECT`.
+- SQLite, which runs the playground, is lenient: it lets you use a `SELECT` alias in `WHERE`. MySQL allows aliases in `GROUP BY` and `HAVING` but not `WHERE`; PostgreSQL allows them in `GROUP BY` only. Write portable SQL and don't rely on the leniency.
+
+This is the *logical* order. The optimiser may do things in any physical order that gives the same answer, such as using an index to sort while it reads. **Core 7** and **Core 8** go there.
+
+## Try it
+
+<Sql title="Picking and computing columns" sql={`SELECT title,
+       year,
+       2026 - year AS age,
+       copies
+FROM books;`} />
+
+Things to try: add `DISTINCT` to `SELECT genre FROM books`; compute `copies * 14` as `max_loan_days`; select a constant column such as `'library' AS source`.
+
+## Challenges
+
+<SqlCh ask="List every member's name and city." sol={`SELECT name, city FROM members;`} start={`SELECT * FROM members;`} />
+
+<SqlCh ask="List the distinct countries authors come from." sol={`SELECT DISTINCT country FROM authors;`} start={`SELECT country FROM authors;`} />
+
+<SqlCh ask="For each book, show its title and how many years old it was in 2026, in a column named age." sol={`SELECT title, 2026 - year AS age FROM books;`} start={`SELECT title FROM books;`} />
+
+<SqlCh ask="Show each author's name and the age they were (or would have been) in 2026, as born_ago." sol={`SELECT name, 2026 - born AS born_ago FROM authors;`} start={`SELECT name, born FROM authors;`} />
+
+<SqlCh ask="List each distinct pair of genre and number of copies." sol={`SELECT DISTINCT genre, copies FROM books;`} start={`SELECT genre, copies FROM books;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Which clause does the database process first, logically?", ["SELECT", "FROM", "WHERE", "ORDER BY"], 1, "FROM comes first: the database must know which rows exist before it can filter, group or choose columns."],
+  ["Why does SELECT 2026 - year AS age FROM books WHERE age > 100 fail in PostgreSQL and MySQL?", ["age is a reserved word", "WHERE runs before SELECT, so age doesn't exist yet", "You can't subtract from a column", "AS is not allowed with numbers"], 1, "Aliases are created in SELECT, which runs after WHERE. Repeat the expression: WHERE 2026 - year > 100."],
+  ["What does SELECT DISTINCT genre, copies FROM books remove?", ["Duplicate genres", "Duplicate copies values", "Rows where both genre and copies repeat", "Nothing"], 2, "DISTINCT works on the whole result row, so it removes rows where every selected column matches another row."],
+  ["Why avoid SELECT * in application code?", ["It's slower to type", "It's not valid SQL", "Adding a column later changes what the code receives, and it reads more data than needed", "It ignores NULLs"], 2, "Name the columns you need. The query stays stable when the table changes and reads less data."],
+  ["Which is true about SQL keywords?", ["They must be uppercase", "They must be lowercase", "They are not case-sensitive", "Only MySQL accepts lowercase"], 2, "SELECT and select are the same. Uppercase keywords are just a readable convention."],
+]} />
+
+## Exercises
+
+### 1. Ten questions, ten queries
+
+Answer each with one query: (1) every book title; (2) every title and year; (3) member names only; (4) the distinct genres; (5) the distinct cities members live in; (6) each book's title with its copies doubled, named `max_out`; (7) each author's name with a constant column `'author'` named `role`; (8) the distinct `(genre, copies)` pairs; (9) each loan's id and loan date; (10) every column of `authors`.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT title FROM books;
+SELECT title, year FROM books;
+SELECT name FROM members;
+SELECT DISTINCT genre FROM books;
+SELECT DISTINCT city FROM members;
+SELECT title, copies * 2 AS max_out FROM books;
+SELECT name, 'author' AS role FROM authors;
+SELECT DISTINCT genre, copies FROM books;
+SELECT id, loaned FROM loans;
+SELECT * FROM authors;
+```
+
+</details>
+
+### 2. Fix the queries
+
+Each has one error. Find and fix it: (a) `SELECT title year FROM books;` (runs, but wrong); (b) `SELECT title, FROM books;` (c) `SELECT 2026 - year AS age FROM books WHERE age > 100;` (fails in MySQL and PostgreSQL)
+
+<details>
+<summary>Show the answer</summary>
+
+(a) Missing comma: `year` becomes an alias for `title`, so you get one column called `year` full of titles. Write `SELECT title, year`. (b) Trailing comma before `FROM`: remove it. (c) Aliases can't be used in `WHERE` in MySQL or PostgreSQL (SQLite happens to allow it): write `WHERE 2026 - year > 100`.
+
+</details>
+
+### 3. Predict the running order
+
+Number the clauses of this query in the order the database applies them, and say which line would fail if you changed `HAVING COUNT(*) > 2` to `WHERE n > 2`.
+
+```sql
+SELECT city, COUNT(*) AS n FROM members WHERE joined >= '2024-06-01' GROUP BY city HAVING COUNT(*) > 2 ORDER BY n;
+```
+
+<details>
+<summary>Show the answer</summary>
+
+FROM (1), WHERE (2), GROUP BY (3), HAVING (4), SELECT (5), ORDER BY (6). A `WHERE n > 2` would fail because `n` is an alias created in step 5, and `WHERE` runs in step 2, before groups even exist.
+
+</details>
+
+## Build: ten questions about the library
+
+Write ten questions a librarian might ask that need only `SELECT`, `FROM`, `DISTINCT` and expressions (no filters yet), and answer each in the playground. Save your queries in a file called `library.sql`; you'll extend it through the whole SQL drawer.

@@ -1,0 +1,200 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Functions and expressions"
+track: s
+module: s4
+meta: "about 50 minutes · MySQL, PostgreSQL and SQLite compared · live playground · 5 challenges · 5-question quiz · 3 exercises"
+lede: "Real queries rarely return columns exactly as stored. You trim names, round numbers, count days between dates, swap NULLs for something readable and label rows by rules. Learn the string, number and date functions you'll use daily, CASE for if-then logic, COALESCE and NULLIF for NULLs, CAST for types, and the different names MySQL and PostgreSQL give to the same thing."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="s4-case" wide caption="CASE is SQL's if-then-else. Each loan goes through the WHEN tests from the top; the first one that's TRUE decides its label. Loans that match nothing get the ELSE value, or NULL if there's no ELSE." />
+
+Three ideas carry this lesson:
+
+1. **An expression computes a value for each row.** Functions, arithmetic and CASE can go anywhere a value can: in `SELECT`, `WHERE`, `ORDER BY` and `GROUP BY`.
+2. **NULL spreads.** Almost any function or arithmetic with a NULL input gives NULL. `COALESCE` is the antidote.
+3. **The ideas are standard; the names aren't.** Every database can find the length of a string, but it might be `LENGTH`, `CHAR_LENGTH` or `LEN`. Learn the idea, then look up the spelling.
+
+## Strings
+
+| Task | MySQL | PostgreSQL | SQLite |
+|---|---|---|---|
+| Join text | `CONCAT(a, ' ', b)` | `a \|\| ' ' \|\| b` or `CONCAT` | `a \|\| ' ' \|\| b` |
+| Upper / lower case | `UPPER`, `LOWER` | `UPPER`, `LOWER` | `UPPER`, `LOWER` |
+| Length in characters | `CHAR_LENGTH(s)` | `LENGTH(s)` | `LENGTH(s)` |
+| Part of a string | `SUBSTRING(s, 1, 4)` | `SUBSTRING(s, 1, 4)` | `SUBSTR(s, 1, 4)` |
+| Find a substring | `LOCATE('x', s)` | `POSITION('x' IN s)` | `INSTR(s, 'x')` |
+| Trim spaces | `TRIM(s)` | `TRIM(s)` | `TRIM(s)` |
+| Replace | `REPLACE(s, 'a', 'b')` | `REPLACE(s, 'a', 'b')` | `REPLACE(s, 'a', 'b')` |
+
+Positions count from 1, not 0. In MySQL, `LENGTH` counts *bytes*, so `LENGTH('García')` is 7; use `CHAR_LENGTH` for characters. And in MySQL, `||` means OR unless you turn on the `PIPES_AS_CONCAT` mode, so use `CONCAT` there.
+
+```sql
+SELECT UPPER(title), LENGTH(title), SUBSTR(name, 1, INSTR(name, ' ') - 1) AS first_name
+FROM books JOIN authors ON authors.id = books.author_id;
+```
+
+## Numbers
+
+```sql
+SELECT 7 / 2,          -- 3 in PostgreSQL and SQLite (whole-number division), 3.5000 in MySQL
+       7 / 2.0,        -- 3.5 everywhere
+       ROUND(17.25, 1),
+       ABS(-4), 10 % 3,
+       FLOOR(2.7), CEIL(2.1);
+```
+
+Integer division is the classic trap: `5 / 10` is 0 in PostgreSQL and SQLite. Make one side a decimal (`5 / 10.0`) or `CAST` it. Use `ROUND` only for display; keep full precision in calculations.
+
+## Dates and times
+
+Every database can do date arithmetic; the syntax differs most of all here.
+
+| Task | MySQL | PostgreSQL | SQLite |
+|---|---|---|---|
+| Today | `CURDATE()` | `CURRENT_DATE` | `date('now')` |
+| Now | `NOW()` | `now()` | `datetime('now')` |
+| Add 21 days | `DATE_ADD(d, INTERVAL 21 DAY)` | `d + INTERVAL '21 days'` | `date(d, '+21 days')` |
+| Days between | `DATEDIFF(b, a)` | `b - a` (dates) | `julianday(b) - julianday(a)` |
+| Year of a date | `YEAR(d)` | `EXTRACT(YEAR FROM d)` | `strftime('%Y', d)` |
+| Format | `DATE_FORMAT(d, '%d %b')` | `to_char(d, 'DD Mon')` | `strftime('%d', d)` |
+
+Store times in UTC (`TIMESTAMP` in MySQL, `timestamptz` in PostgreSQL) and convert to local time when displaying. **SQL 16** covers time zones properly.
+
+## CASE
+
+```sql
+SELECT id,
+  CASE
+    WHEN returned IS NULL THEN 'out'
+    WHEN julianday(returned) - julianday(loaned) <= 14 THEN 'on time'
+    WHEN julianday(returned) - julianday(loaned) <= 21 THEN 'late'
+    ELSE 'very late'
+  END AS status
+FROM loans;
+```
+
+- Tests are tried in order and the first TRUE one wins, so put the narrow cases first.
+- No `ELSE` means NULL for rows that match nothing.
+- There's a short form for equality tests: `CASE genre WHEN 'Poetry' THEN 'P' WHEN 'Fiction' THEN 'F' ELSE '?' END`.
+- CASE works everywhere: `ORDER BY CASE WHEN returned IS NULL THEN 0 ELSE 1 END`, or inside an aggregate to count conditionally (**SQL 5**).
+
+## COALESCE and NULLIF
+
+```sql
+COALESCE(returned, 'still out')   -- the first non-NULL argument
+NULLIF(copies, 0)                 -- NULL if copies = 0, otherwise copies
+```
+
+- `COALESCE(a, b, c)` returns the first argument that isn't NULL. Use it to show a default, or to treat a missing value as zero: `COALESCE(discount, 0)`.
+- `NULLIF(a, b)` turns a value into NULL. Its classic use is avoiding division by zero: `loans / NULLIF(copies, 0)` gives NULL instead of an error.
+- MySQL's `IFNULL(a, b)` and SQL Server's `ISNULL(a, b)` are two-argument versions of `COALESCE`. Prefer `COALESCE`, which works everywhere.
+
+## CAST
+
+```sql
+CAST('12' AS INTEGER) + 1     -- 13
+CAST(year AS TEXT)            -- PostgreSQL also: year::text
+CAST(19.99 AS DECIMAL(6,2))
+```
+
+Databases convert types quietly in many places (`'12' + 1` is 13 in MySQL and SQLite; PostgreSQL refuses). Relying on that makes queries fragile. Cast on purpose, and store values in the right type in the first place.
+
+<Callout kind="warn" title="Functions on columns in WHERE">
+`WHERE YEAR(loaned) = 2026` has to compute the year for every row, so it can't use an index on `loaned`. Write the range instead: `WHERE loaned >= '2026-01-01' AND loaned < '2027-01-01'`. **Design 8** calls this keeping conditions *sargable*.
+</Callout>
+
+## Try it
+
+The report from this card's build: label every loan by how long it was out, with days and a readable return date.
+
+<Sql title="Label every loan" sql={`SELECT l.id,
+       b.title,
+       COALESCE(l.returned, 'still out') AS returned,
+       CAST(julianday(COALESCE(l.returned, '2026-12-22')) - julianday(l.loaned) AS INTEGER) AS days,
+       CASE
+         WHEN l.returned IS NULL THEN 'out'
+         WHEN julianday(l.returned) - julianday(l.loaned) <= 14 THEN 'on time'
+         WHEN julianday(l.returned) - julianday(l.loaned) <= 21 THEN 'late'
+         ELSE 'very late'
+       END AS status
+FROM loans l JOIN books b ON b.id = l.book_id
+ORDER BY l.id;`} />
+
+## Challenges
+
+<SqlCh ask="Show every member's name in capitals and its length in characters." sol={`SELECT UPPER(name), LENGTH(name) FROM members;`} start={`SELECT name FROM members;`} />
+
+<SqlCh ask="Show each book's title and its author_id, but show 0 instead of NULL for the unknown author." sol={`SELECT title, COALESCE(author_id, 0) FROM books;`} start={`SELECT title, author_id FROM books;`} />
+
+<SqlCh ask="Show each loan's id and the date it was due back, 21 days after it was loaned (SQLite: date(loaned, '+21 days'))." sol={`SELECT id, date(loaned, '+21 days') FROM loans;`} start={`SELECT id, loaned FROM loans;`} />
+
+<SqlCh ask="Label each book 'old' if published before 1950, 'modern' otherwise. Return the title and the label." sol={`SELECT title, CASE WHEN year < 1950 THEN 'old' ELSE 'modern' END FROM books;`} start={`SELECT title, year FROM books;`} />
+
+<SqlCh ask="For each loan that has been returned, show its id and how many days it was out, as a whole number." sol={`SELECT id, CAST(julianday(returned) - julianday(loaned) AS INTEGER) FROM loans WHERE returned IS NOT NULL;`} start={`SELECT id, loaned, returned FROM loans;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What is COALESCE(NULL, NULL, 'x', 'y')?", ["NULL", "'x'", "'y'", "An error"], 1, "COALESCE returns its first argument that isn't NULL."],
+  ["In PostgreSQL, what is 5 / 10?", ["0.5", "0", "1", "An error"], 1, "Two integers give integer division in PostgreSQL and SQLite. Write 5 / 10.0, or cast one side."],
+  ["A CASE has no ELSE and a row matches no WHEN. What is the result for that row?", ["An empty string", "0", "NULL", "An error"], 2, "Without ELSE, unmatched rows get NULL."],
+  ["Why is WHERE YEAR(loaned) = 2026 slower than a date range?", ["YEAR is a slow function", "Wrapping the column in a function stops the database using an index on it", "It returns more rows", "It isn't slower"], 1, "The index is sorted by loaned, not by YEAR(loaned). A range on the bare column can use the index."],
+  ["What is NULLIF(copies, 0) useful for?", ["Replacing NULL with 0", "Avoiding division by zero by turning 0 into NULL", "Counting zeros", "Removing rows"], 1, "x / NULLIF(copies, 0) gives NULL when copies is 0, instead of an error."],
+]} />
+
+## Exercises
+
+### 1. Translate between dialects
+
+Write each in MySQL and PostgreSQL: (a) a member's name and city as one string like "Ayesha Rahman (Dhaka)"; (b) the date 21 days after each loan; (c) the number of days each returned loan was out.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+-- MySQL
+SELECT CONCAT(name, ' (', city, ')') FROM members;
+SELECT DATE_ADD(loaned, INTERVAL 21 DAY) FROM loans;
+SELECT DATEDIFF(returned, loaned) FROM loans WHERE returned IS NOT NULL;
+
+-- PostgreSQL
+SELECT name || ' (' || city || ')' FROM members;
+SELECT loaned + INTERVAL '21 days' FROM loans;      -- or loaned + 21 for a date column
+SELECT returned - loaned FROM loans WHERE returned IS NOT NULL;
+```
+
+</details>
+
+### 2. Predict the NULLs
+
+What does each return for Beowulf (author_id NULL, year 1000)? (a) `author_id + 1`; (b) `COALESCE(author_id, -1)`; (c) `CASE WHEN author_id = 1 THEN 'Morrison' ELSE 'someone else' END`; (d) `'Book ' || author_id` in SQLite.
+
+<details>
+<summary>Show the answer</summary>
+
+(a) NULL. (b) -1. (c) 'someone else': the WHEN test is UNKNOWN, which isn't TRUE, so ELSE applies. (d) NULL: joining text with NULL gives NULL in SQLite and PostgreSQL (MySQL's `CONCAT` also gives NULL; `CONCAT_WS` skips NULLs).
+
+</details>
+
+### 3. Fix the slow filter
+
+Rewrite each so it can use an index on the column: (a) `WHERE strftime('%Y-%m', loaned) = '2026-11'`; (b) `WHERE UPPER(name) = 'SAM LEE'`; (c) `WHERE copies * 2 > 4`.
+
+<details>
+<summary>Show the answer</summary>
+
+(a) `WHERE loaned >= '2026-11-01' AND loaned < '2026-12-01'`. (b) Store names in a case-insensitive collation, or create an expression index on `UPPER(name)` (PostgreSQL and SQLite support these; MySQL 8 has functional indexes). (c) `WHERE copies > 2`: move the arithmetic to the constant side.
+
+</details>
+
+## Build: a report that labels every loan
+
+Extend the playground query into a full report: member name, book title, loaned and returned dates in a readable form, days out, and a status of on time, late, very late or out. Add a column `overdue_by` showing how many days past 21 an unreturned loan is (NULL for returned loans). Sort with the most overdue first.

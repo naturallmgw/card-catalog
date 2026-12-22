@@ -1,0 +1,166 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Set operations"
+track: s
+module: s8
+meta: "about 30 minutes · works in MySQL 8, PostgreSQL and SQLite · live playground · 4 challenges · 5-question quiz · 3 exercises"
+lede: "Joins put tables side by side; set operations stack results on top of each other. UNION combines two results, INTERSECT keeps what's in both, and EXCEPT keeps what's in the first but not the second. Learn the rules for matching columns, why UNION ALL is usually what you want, and which versions of MySQL support what."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="s8-sets" wide caption="Set operations combine the rows of two queries. Unlike joins, they don't add columns: both queries must return the same number of columns, and the result is a single list of rows." />
+
+Three ideas carry this lesson:
+
+1. **Set operations stack rows, joins add columns.** Each side is a complete query, and their results are combined as lists.
+2. **The two sides must line up.** Same number of columns, compatible types, matched by position, not by name.
+3. **UNION removes duplicates; UNION ALL keeps them.** Removing duplicates costs a sort or a hash, so use UNION ALL unless you need distinct rows.
+
+## UNION and UNION ALL
+
+"One list of every name in the library", members and authors together:
+
+```sql
+SELECT name, 'member' AS kind FROM members
+UNION ALL
+SELECT name, 'author' AS kind FROM authors
+ORDER BY name;
+```
+
+- `UNION ALL` keeps every row from both sides: 6 + 10 = 16 rows.
+- `UNION` removes duplicate rows from the combined result. If the same name appeared in both lists with the same `kind`, it would appear once.
+- Column names come from the **first** query. Columns are matched by position: the first column of each side goes together, whatever it's called.
+- `ORDER BY` and `LIMIT` at the end apply to the whole combined result. To sort or limit one side, put it in brackets or a derived table.
+
+## INTERSECT and EXCEPT
+
+```sql
+-- Members who have both returned a book and still have one out
+SELECT member_id FROM loans WHERE returned IS NULL
+INTERSECT
+SELECT member_id FROM loans WHERE returned IS NOT NULL;
+
+-- Books that were borrowed and are NOT fiction
+SELECT book_id FROM loans
+EXCEPT
+SELECT id FROM books WHERE genre = 'Fiction';
+```
+
+- `INTERSECT` keeps rows that appear in both results.
+- `EXCEPT` keeps rows from the first that don't appear in the second. Oracle calls it `MINUS`.
+- Both remove duplicates. PostgreSQL also has `INTERSECT ALL` and `EXCEPT ALL`, which count duplicates.
+- Unlike `=`, set operations treat two NULLs as the same value when comparing rows, so `EXCEPT` is a NULL-safe "not in".
+
+| | MySQL | PostgreSQL | SQLite |
+|---|---|---|---|
+| `UNION`, `UNION ALL` | yes | yes | yes |
+| `INTERSECT`, `EXCEPT` | from 8.0.31 | yes | yes |
+| `… ALL` variants of those | from 8.0.31 | yes | no |
+
+On older MySQL, write `INTERSECT` as `EXISTS` and `EXCEPT` as `NOT EXISTS` (**SQL 7**).
+
+## Precedence and brackets
+
+`INTERSECT` binds tighter than `UNION` and `EXCEPT` in PostgreSQL and MySQL (SQLite applies them left to right). Use brackets whenever you mix them:
+
+```sql
+(SELECT city FROM members WHERE joined < '2025-01-01')
+UNION
+(SELECT city FROM members WHERE id IN (SELECT member_id FROM loans WHERE returned IS NULL));
+```
+
+(SQLite doesn't accept brackets around the parts; use derived tables instead.)
+
+<Callout kind="tip" title="Combining similar tables">
+UNION ALL is the standard way to query several tables with the same shape as one, such as <code>loans_2025</code> and <code>loans_2026</code>. Add a constant column saying where each row came from. A view (**SQL 13**) can hide the union behind one name.
+</Callout>
+
+## Try it
+
+<Sql title="One contact list" sql={`SELECT name, 'member' AS kind, city AS place FROM members
+UNION ALL
+SELECT name, 'author', country FROM authors
+ORDER BY kind, name;`} />
+
+Try: change `UNION ALL` to `UNION` (same 16 rows, since nobody is both); list every city and country with `UNION` (distinct places); find which members have never borrowed anything with `EXCEPT`.
+
+## Challenges
+
+<SqlCh ask="Make one list of every member's name and every author's name, with duplicates kept." sol={`SELECT name FROM members UNION ALL SELECT name FROM authors;`} start={`SELECT name FROM members;`} />
+
+<SqlCh ask="List the ids of members who have never borrowed a book, using EXCEPT." sol={`SELECT id FROM members EXCEPT SELECT member_id FROM loans;`} start={`SELECT id FROM members
+EXCEPT
+SELECT ...;`} />
+
+<SqlCh ask="List the book ids that have been both borrowed and tagged as Fiction (genre), using INTERSECT." sol={`SELECT book_id FROM loans INTERSECT SELECT id FROM books WHERE genre = 'Fiction';`} start={`SELECT book_id FROM loans;`} />
+
+<SqlCh ask="List every distinct place in the library: the cities members live in and the countries authors come from, in one column." sol={`SELECT city FROM members UNION SELECT country FROM authors;`} start={`SELECT city FROM members UNION ALL SELECT country FROM authors;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What must be true of the two queries in a UNION?", ["Same table", "Same column names", "Same number of columns, with compatible types", "Same number of rows"], 2, "Columns are matched by position, so the counts must match and the types must be compatible. Names come from the first query."],
+  ["members has 6 rows and authors 10. How many rows does SELECT name FROM members UNION ALL SELECT name FROM authors return?", ["6", "10", "16", "60"], 2, "UNION ALL keeps every row from both sides."],
+  ["Why prefer UNION ALL when you know there are no duplicates?", ["It's the only one MySQL supports", "It skips the work of finding and removing duplicates", "It sorts the result", "It handles NULLs"], 1, "UNION has to sort or hash the combined rows to remove duplicates. UNION ALL just appends."],
+  ["What does A EXCEPT B return?", ["Rows in A or B", "Rows in both", "Rows in A that aren't in B", "Rows in B that aren't in A"], 2, "EXCEPT subtracts the second result from the first."],
+  ["In a UNION, which query's column names does the result use?", ["The first", "The last", "Whichever is longer", "Neither: columns are numbered"], 0, "The first query's names (and aliases) become the result's column names."],
+]} />
+
+## Exercises
+
+### 1. A combined contact list
+
+Build one contact list with three columns: `name`, `kind` ('member' or 'author') and `where_from` (city or country). Sort by kind, then name.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT name, 'member' AS kind, city AS where_from FROM members
+UNION ALL
+SELECT name, 'author', country FROM authors
+ORDER BY kind, name;
+```
+
+</details>
+
+### 2. EXCEPT versus NOT EXISTS
+
+Write "authors with no books" with `EXCEPT` and compare it with the `NOT IN` version from **SQL 7**. Why does EXCEPT work when NOT IN failed?
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT id FROM authors EXCEPT SELECT author_id FROM books;
+```
+
+It returns 10 (Asimov). Set operations compare whole rows and treat NULLs as equal to each other; the NULL from Beowulf simply doesn't match any author id. NOT IN uses `<>`, where a NULL makes every comparison UNKNOWN.
+
+</details>
+
+### 3. Old MySQL
+
+Rewrite the INTERSECT challenge (borrowed books that are fiction) for MySQL 5.7, which has no INTERSECT.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT DISTINCT l.book_id FROM loans l
+WHERE EXISTS (SELECT 1 FROM books b WHERE b.id = l.book_id AND b.genre = 'Fiction');
+```
+
+`DISTINCT` gives INTERSECT's duplicate removal.
+
+</details>
+
+## Build: one combined contact list
+
+Imagine the library also keeps a `staff` table with name and email. Write the CREATE TABLE and a few INSERTs in the playground, then build a single "everyone we can contact" list from members, authors and staff, with a `kind` column, and count how many people of each kind there are by wrapping the UNION in a derived table and grouping it.

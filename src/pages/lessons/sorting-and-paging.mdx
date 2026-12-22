@@ -1,0 +1,182 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Sorting and paging"
+track: s
+module: s3
+meta: "about 35 minutes · works in MySQL, PostgreSQL and SQLite · live playground · 4 challenges · 5-question quiz · 3 exercises"
+lede: "Without ORDER BY, a database may return rows in any order it likes. Learn to sort by several columns, up or down, to control where NULLs go, and to show results one page at a time with LIMIT and OFFSET. Then learn why big offsets get slow and the keyset trick that keeps page 5,000 as fast as page 1."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="s3-page" wide caption="Left: the books sorted newest first, with page 2 (three per page) marked. Two books share 1987, so add a tie-breaker or a book can appear on two pages, or none. Right: OFFSET reads and throws away every row before the page; keyset paging jumps straight to it." />
+
+Three ideas carry this lesson:
+
+1. **Order is something you ask for.** If the result order matters, use `ORDER BY`, every time.
+2. **Sort by enough columns to make the order unique.** Ties are broken arbitrarily otherwise, and arbitrary can change between runs.
+3. **LIMIT cuts the sorted result; OFFSET skips rows first.** OFFSET is simple and gets slower the further you go.
+
+## ORDER BY
+
+```sql
+SELECT title, year FROM books ORDER BY year;            -- oldest first
+SELECT title, year FROM books ORDER BY year DESC;       -- newest first
+SELECT name, city  FROM members ORDER BY city, name;    -- by city, then name within a city
+SELECT name, city  FROM members ORDER BY city DESC, name ASC;
+```
+
+- `ASC` (ascending) is the default; `DESC` reverses. Each column has its own direction.
+- You can sort by an expression or by a `SELECT` alias: `ORDER BY 2026 - year`, or `ORDER BY age` if `age` is an alias.
+- You can sort by a column you don't select: `SELECT title FROM books ORDER BY year`.
+- `ORDER BY 2` (sort by the second selected column) works but is fragile; reorder the columns and the meaning changes.
+
+### How text sorts
+
+Text sorts by the column's **collation**: the rules for comparing characters. Common surprises:
+
+- Uppercase and lowercase may sort together or apart, depending on the collation.
+- Numbers stored as text sort as text: `'10'` comes before `'9'`. Store numbers in number columns.
+- Accented letters (`é`, `ñ`) and other scripts (Bangla, Japanese) sort by language rules only with the right collation. **SQL 16** and **Design 7** cover collations.
+
+## Where do NULLs go?
+
+| Database | `ASC` | `DESC` | Override |
+|---|---|---|---|
+| PostgreSQL | NULLs last | NULLs first | `NULLS FIRST` / `NULLS LAST` |
+| MySQL | NULLs first | NULLs last | sort by `col IS NULL` first |
+| SQLite | NULLs first | NULLs last | `NULLS FIRST` / `NULLS LAST` |
+
+PostgreSQL treats NULL as larger than any value; MySQL and SQLite as smaller. To get the same order everywhere:
+
+```sql
+-- PostgreSQL and SQLite
+SELECT id, returned FROM loans ORDER BY returned DESC NULLS LAST;
+-- MySQL: FALSE (0) sorts before TRUE (1), so non-NULLs come first
+SELECT id, returned FROM loans ORDER BY returned IS NULL, returned DESC;
+```
+
+## LIMIT, OFFSET and FETCH FIRST
+
+```sql
+SELECT title, year FROM books ORDER BY year DESC LIMIT 3;            -- the 3 newest
+SELECT title, year FROM books ORDER BY year DESC LIMIT 3 OFFSET 3;   -- the next 3
+```
+
+| | MySQL | PostgreSQL | SQLite | Standard SQL |
+|---|---|---|---|---|
+| First 3 | `LIMIT 3` | `LIMIT 3` | `LIMIT 3` | `FETCH FIRST 3 ROWS ONLY` |
+| Skip 3, take 3 | `LIMIT 3 OFFSET 3` or `LIMIT 3, 3` | `LIMIT 3 OFFSET 3` | `LIMIT 3 OFFSET 3` | `OFFSET 3 ROWS FETCH NEXT 3 ROWS ONLY` |
+
+PostgreSQL supports the standard form too. SQL Server uses `TOP 3` or the standard form.
+
+For page *n* (counting from 1) with *k* rows per page: `LIMIT k OFFSET (n - 1) * k`.
+
+<Callout kind="warn" title="LIMIT without ORDER BY">
+`SELECT * FROM books LIMIT 3` returns *some* 3 books. Which ones can change after an update, a new index or a version upgrade. Always pair LIMIT with ORDER BY, and make the ORDER BY unique.
+</Callout>
+
+## Ties and stable pages
+
+*Beloved* and *Norwegian Wood* were both published in 1987. Sorted by `year DESC` only, either may come first, so with three per page one of them can appear on page 1 and page 2, or vanish entirely. Add a unique column as the last tie-breaker:
+
+```sql
+SELECT title, year FROM books ORDER BY year DESC, id LIMIT 3 OFFSET 3;
+```
+
+## Why big offsets get slow, and keyset paging
+
+`OFFSET 100000` means "produce 100,010 rows in order and throw the first 100,000 away". Even with an index on the sort column, the database must step past every skipped row. Page 1 is instant; page 10,000 is not.
+
+**Keyset paging** (also called seek or cursor paging) remembers where the last page ended and asks for rows after it:
+
+```sql
+-- page 1
+SELECT id, title, year FROM books ORDER BY year DESC, id DESC LIMIT 3;
+-- the last row was (1987, 12). Page 2:
+SELECT id, title, year FROM books
+WHERE (year, id) < (1987, 12)
+ORDER BY year DESC, id DESC LIMIT 3;
+```
+
+With an index on `(year, id)`, the database jumps straight to the right place: every page costs the same. The trade-off is that you can only go to the next or previous page, not straight to page 500, which suits infinite scrolling and APIs well. (Row comparisons like `(year, id) < (1987, 12)` work in PostgreSQL, MySQL and SQLite. Otherwise write `year < 1987 OR (year = 1987 AND id < 12)`.)
+
+## Try it
+
+<Sql title="Sorting and pages" sql={`-- Page 2 of books, newest first, 3 per page
+SELECT id, title, year
+FROM books
+ORDER BY year DESC, id
+LIMIT 3 OFFSET 3;`} />
+
+Try: change to `OFFSET 0` and `OFFSET 6`; sort members by city then name; sort loans by `returned DESC NULLS LAST`; take the keyset page 2 query above and run it.
+
+## Challenges
+
+<SqlCh ordered ask="List the three oldest books: title and year, oldest first." sol={`SELECT title, year FROM books ORDER BY year LIMIT 3;`} start={`SELECT title, year FROM books LIMIT 3;`} />
+
+<SqlCh ordered ask="List members' names and cities sorted by city (Z to A), then by name (A to Z)." sol={`SELECT name, city FROM members ORDER BY city DESC, name;`} start={`SELECT name, city FROM members ORDER BY city;`} />
+
+<SqlCh ordered ask="Show page 3 of books sorted by title A to Z, with 5 books per page. Return the titles." sol={`SELECT title FROM books ORDER BY title LIMIT 5 OFFSET 10;`} start={`SELECT title FROM books ORDER BY title LIMIT 5;`} />
+
+<SqlCh ordered ask="List loan ids with their return dates, earliest return first, with loans not yet returned at the end. Break ties by id." sol={`SELECT id, returned FROM loans ORDER BY returned NULLS LAST, id;`} start={`SELECT id, returned FROM loans ORDER BY returned, id;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What order does SELECT * FROM books return without ORDER BY?", ["By primary key", "Insertion order", "Whatever order the database finds convenient", "Alphabetical"], 2, "No order is promised. It often looks like id order, until it isn't."],
+  ["How do you get page 4 with 20 rows per page?", ["LIMIT 20 OFFSET 80", "LIMIT 20 OFFSET 60", "LIMIT 80", "LIMIT 4 OFFSET 20"], 1, "Skip the first 3 pages: (4 - 1) × 20 = 60 rows."],
+  ["In PostgreSQL, where do NULLs go with ORDER BY returned ASC?", ["First", "Last", "They are removed", "Random"], 1, "PostgreSQL treats NULL as larger than every value, so they come last in ascending order. MySQL and SQLite put them first."],
+  ["Why add id as a final ORDER BY column?", ["It makes sorting faster", "It makes the order unique so pages don't overlap or skip rows", "It's required with LIMIT", "It removes duplicates"], 1, "With ties, the database may order tied rows differently each time. A unique last column fixes the order."],
+  ["Why does OFFSET 1000000 get slow?", ["The number is too big for SQL", "The database still has to step past a million rows before returning any", "OFFSET disables indexes", "It sorts twice"], 1, "Skipped rows are still produced and thrown away. Keyset paging avoids this by starting right after the last row seen."],
+]} />
+
+## Exercises
+
+### 1. A paged list of books
+
+Write the query for page *n* of books, newest first, 4 per page, with a stable order. Then list what pages 1 to 5 contain.
+
+<details>
+<summary>Show the answer</summary>
+
+`SELECT id, title, year FROM books ORDER BY year DESC, id LIMIT 4 OFFSET (n - 1) * 4;` Pages 1 to 4 have 4 books each and page 5 has the last one (Beowulf), since there are 17 books.
+
+</details>
+
+### 2. Same order everywhere
+
+Write an ORDER BY that lists loans by return date ascending with NULLs last, and that works unchanged in MySQL, PostgreSQL and SQLite.
+
+<details>
+<summary>Show the answer</summary>
+
+`ORDER BY returned IS NULL, returned`. `returned IS NULL` is 0 (false) for returned loans and 1 (true) otherwise, so returned loans come first, then the NULLs. (In PostgreSQL, false sorts before true, so it works there too.)
+
+</details>
+
+### 3. Keyset page 3
+
+Using keyset paging (newest first, 3 per page, tie-broken by id descending), page 2 ended with the book `(1977, 2)`. Write the query for page 3 and list its books.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT id, title, year FROM books
+WHERE (year, id) < (1977, 2)
+ORDER BY year DESC, id DESC LIMIT 3;
+```
+
+The Dispossessed (1974), Nondito Noroke (1972) and The Left Hand of Darkness (1969).
+
+</details>
+
+## Build: a paged list of books, newest first
+
+Add two versions of "books, newest first, 5 per page" to `library.sql`: one with `OFFSET`, one with keyset paging. Write down what an app must remember between requests for each, and which one lets a user jump to the last page.

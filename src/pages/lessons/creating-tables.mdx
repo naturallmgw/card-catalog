@@ -1,0 +1,233 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Creating tables"
+track: s
+module: s9
+meta: "about 50 minutes · MySQL and PostgreSQL side by side · live playground starting empty · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Until now you've queried tables someone else made. Now you'll make them. Learn CREATE TABLE, choose data types in MySQL and PostgreSQL, give tables automatic ids with AUTO_INCREMENT, SERIAL and identity columns, change a table later with ALTER TABLE, remove it with DROP, and pick names that you won't regret. You'll build the whole library schema from nothing."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="s9-create" wide caption="Each line of CREATE TABLE declares one column: its name, its type and its rules. The table definition is the contract every row must meet." />
+
+Three ideas carry this lesson:
+
+1. **CREATE TABLE is a contract.** Names, types and rules decide what can ever be stored. Spend the time to get it right.
+2. **Pick types for meaning, not just to fit.** A year is a number, a price is an exact decimal, a moment is a timestamp in UTC.
+3. **Tables change over time.** ALTER TABLE adds, renames and drops columns. On big, busy tables that needs care (**Practice 4**).
+
+## CREATE TABLE
+
+```sql
+CREATE TABLE authors (
+  id      INTEGER PRIMARY KEY,
+  name    TEXT NOT NULL,
+  country TEXT,
+  born    INTEGER
+);
+```
+
+- Columns are separated by commas; the last has none.
+- `IF NOT EXISTS` skips creation if the table is already there: `CREATE TABLE IF NOT EXISTS authors (…)`.
+- Rules that span several columns go after the columns: `PRIMARY KEY (student_id, course_id)`, `UNIQUE (email)`. **SQL 10** covers every kind of rule.
+
+## Data types side by side
+
+| Meaning | MySQL | PostgreSQL | Notes |
+|---|---|---|---|
+| Small whole number | `SMALLINT` (±32k), `TINYINT` | `smallint` | Years, counts |
+| Whole number | `INT` (±2.1 billion) | `integer` | Most counts and ids |
+| Big whole number | `BIGINT` | `bigint` | Ids for tables that may grow large |
+| Exact decimal | `DECIMAL(10,2)` | `numeric(10,2)` | Money: 10 digits, 2 after the point |
+| Approximate | `FLOAT`, `DOUBLE` | `real`, `double precision` | Measurements |
+| Short text with a limit | `VARCHAR(200)` | `varchar(200)` | MySQL needs a length |
+| Long text | `TEXT` | `text` | PostgreSQL: `text` for everything is fine |
+| True / false | `BOOLEAN` (= `TINYINT(1)`) | `boolean` | |
+| Date | `DATE` | `date` | |
+| Date and time | `DATETIME`, `TIMESTAMP` | `timestamp`, `timestamptz` | Prefer UTC; PostgreSQL `timestamptz` |
+| Fixed set of values | `ENUM('a','b')` | `CREATE TYPE … AS ENUM` | Or a lookup table |
+| JSON | `JSON` | `json`, `jsonb` | **Design 1** |
+| Unique id | `BINARY(16)` or `CHAR(36)` | `uuid` | |
+
+In MySQL, `TIMESTAMP` is stored in UTC and converted to the session's time zone; `DATETIME` is stored exactly as given. In PostgreSQL, `timestamptz` stores an instant in UTC and `timestamp` stores a wall-clock time with no zone.
+
+SQLite has only five storage classes (NULL, INTEGER, REAL, TEXT, BLOB) and accepts any type name, mapping it by *affinity*: `VARCHAR(200)` becomes TEXT, `DECIMAL` becomes NUMERIC. A `STRICT` table enforces types properly. **More 1** has the details.
+
+## Automatic ids
+
+| | MySQL | PostgreSQL | SQLite |
+|---|---|---|---|
+| Classic | `id INT AUTO_INCREMENT PRIMARY KEY` | `id SERIAL PRIMARY KEY` | `id INTEGER PRIMARY KEY` |
+| Standard SQL | n/a | `id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY` | n/a |
+
+Leave the id out of the INSERT and the database fills in the next number:
+
+```sql
+INSERT INTO authors (name, country) VALUES ('Mahasweta Devi', 'India');
+```
+
+In PostgreSQL, prefer identity columns to `SERIAL` in new code: they're standard SQL, and `GENERATED ALWAYS` stops code from accidentally inserting its own ids. Ids can have gaps (after a rolled-back insert, for example); never rely on them being consecutive.
+
+## The library schema, in MySQL and PostgreSQL
+
+```sql
+-- MySQL 8
+CREATE TABLE books (
+  id        INT AUTO_INCREMENT PRIMARY KEY,
+  title     VARCHAR(200) NOT NULL,
+  author_id INT,
+  year      SMALLINT,
+  genre     VARCHAR(40),
+  copies    INT NOT NULL DEFAULT 1,
+  FOREIGN KEY (author_id) REFERENCES authors(id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+-- PostgreSQL
+CREATE TABLE books (
+  id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  title     text NOT NULL,
+  author_id bigint REFERENCES authors(id),
+  year      smallint,
+  genre     text,
+  copies    integer NOT NULL DEFAULT 1
+);
+```
+
+`utf8mb4` is MySQL's real UTF-8, which stores emoji and every script; it's the default in MySQL 8. **Design 7** explains why the older `utf8` isn't.
+
+## ALTER TABLE
+
+```sql
+ALTER TABLE members ADD COLUMN email TEXT;
+ALTER TABLE members RENAME COLUMN city TO town;
+ALTER TABLE members DROP COLUMN town;
+ALTER TABLE books RENAME TO titles;
+-- changing a type:
+ALTER TABLE books MODIFY year INT;                -- MySQL
+ALTER TABLE books ALTER COLUMN year TYPE integer; -- PostgreSQL
+```
+
+A new column is NULL in existing rows unless you give a `DEFAULT`. Adding a `NOT NULL` column to a table with rows needs a default. SQLite's ALTER TABLE is limited: it can add, rename and drop columns, but changing a type means building a new table and copying the data.
+
+<Callout kind="warn" title="Schema changes on live tables">
+On a large table, some ALTERs rewrite every row and can lock the table for minutes. MySQL 8 and PostgreSQL make many changes instant (adding a nullable column, for instance), but not all. Test on a copy first. **Practice 4** shows how to change busy tables safely.
+</Callout>
+
+## DROP and TRUNCATE
+
+```sql
+DROP TABLE IF EXISTS old_loans;    -- the table and its data are gone
+TRUNCATE TABLE loans;              -- empty it, keep the table (not in SQLite: use DELETE FROM loans)
+```
+
+There's no undo for `DROP` outside a transaction (PostgreSQL can roll back a DROP inside one; MySQL can't). Back up first (**Practice 5**).
+
+## Naming conventions
+
+- Use `snake_case`, all lower case: `member_id`, not `MemberID`. Unquoted names are folded to lower case in PostgreSQL, and quoted mixed-case names are painful.
+- Plural or singular table names both work; pick one and stick to it (this site uses plural: `books`).
+- Foreign keys: `<thing>_id`, as in `author_id`.
+- Avoid reserved words as names: `order`, `user`, `group` and `year` in some databases. `year` works in our databases, but `order` needs quoting everywhere.
+- Name things by meaning, not type: `joined`, not `date1`.
+
+## Try it: build it from nothing
+
+This playground starts **empty**. Run it to create `authors` and `books`, add a few rows, and query them. Then add `members` and `loans` yourself.
+
+<Sql blank title="An empty database" sql={`CREATE TABLE authors (
+  id      INTEGER PRIMARY KEY,
+  name    TEXT NOT NULL,
+  country TEXT,
+  born    INTEGER
+);
+CREATE TABLE books (
+  id        INTEGER PRIMARY KEY,
+  title     TEXT NOT NULL,
+  author_id INTEGER REFERENCES authors(id),
+  year      INTEGER,
+  copies    INTEGER NOT NULL DEFAULT 1
+);
+INSERT INTO authors (name, country, born) VALUES ('Mahasweta Devi', 'India', 1926);
+INSERT INTO books (title, author_id, year) VALUES ('Hajar Churashir Maa', 1, 1974);
+SELECT b.id, b.title, a.name, b.copies FROM books b JOIN authors a ON a.id = b.author_id;`} />
+
+Notice `copies` is 1 without being given (the `DEFAULT`), and both ids were filled in.
+
+## Challenges
+
+<SqlCh blank ask="Create a table named members with columns id (integer primary key), name (text, required), city (text) and joined (text). The check lists its columns." sol={`CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT NOT NULL, city TEXT, joined TEXT);`} check={`SELECT name, type, "notnull", pk FROM pragma_table_info('members');`} start={`CREATE TABLE members (
+  
+);`} />
+
+<SqlCh ask="Add a column email (text) to the library's members table. The check lists the columns of members." sol={`ALTER TABLE members ADD COLUMN email TEXT;`} check={`SELECT name, type FROM pragma_table_info('members');`} start={`ALTER TABLE members ...;`} />
+
+<SqlCh blank ask="Create a table tags with a text column tag that is the primary key, then insert 'classic' and 'poetry'. The check lists the tags." sol={`CREATE TABLE tags (tag TEXT PRIMARY KEY);
+INSERT INTO tags VALUES ('classic'), ('poetry');`} check={`SELECT * FROM tags ORDER BY tag;`} start={`CREATE TABLE tags (...);`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Which type should hold a price in MySQL?", ["FLOAT", "DECIMAL(10,2)", "VARCHAR(10)", "INT"], 1, "DECIMAL stores exact values; floating point can't represent most decimal fractions exactly."],
+  ["What is PostgreSQL's standard-SQL way to make an automatic id?", ["AUTO_INCREMENT", "SERIAL", "GENERATED ALWAYS AS IDENTITY", "ROWID"], 2, "Identity columns are standard and stricter than SERIAL. AUTO_INCREMENT is MySQL's."],
+  ["You add a column with ALTER TABLE ... ADD COLUMN email TEXT. What's in it for existing rows?", ["An empty string", "NULL", "An error", "The column name"], 1, "Existing rows get NULL unless you give a DEFAULT."],
+  ["Why name a column member_id rather than MemberID?", ["It's shorter", "PostgreSQL folds unquoted names to lower case, so mixed case forces quotes everywhere", "MySQL requires it", "Underscores are faster"], 1, "snake_case works unquoted in every database."],
+  ["What is the difference between DROP TABLE and TRUNCATE TABLE?", ["None", "DROP removes the table itself; TRUNCATE empties it and keeps the definition", "TRUNCATE is undoable, DROP isn't", "DROP only removes data"], 1, "TRUNCATE keeps the table and removes every row quickly; DROP removes the table entirely."],
+]} />
+
+## Exercises
+
+### 1. Choose the types
+
+Pick MySQL and PostgreSQL types for: a product price; a phone number; a user's date of birth; the time an order was placed; a rating from 1 to 5; a country code like 'BD'.
+
+<details>
+<summary>Show the answer</summary>
+
+Price: `DECIMAL(10,2)` / `numeric(10,2)`. Phone: `VARCHAR(20)` / `text`, because phone numbers aren't numbers (leading zeros, `+`). Date of birth: `DATE` / `date`. Order time: `TIMESTAMP` / `timestamptz`, stored in UTC. Rating: `TINYINT` / `smallint` with a CHECK between 1 and 5. Country: `CHAR(2)` / `char(2)` or `text` with a CHECK on length.
+
+</details>
+
+### 2. Read a schema
+
+What's wrong with this table? `CREATE TABLE Order (OrderID int, Date varchar(20), Total float, CustomerName varchar(50));`
+
+<details>
+<summary>Show the answer</summary>
+
+`Order` is a reserved word; mixed-case names; no primary key; a date stored as text; money in a float; the customer's name copied in instead of a `customer_id` foreign key. Better: `CREATE TABLE orders (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, placed_at timestamptz NOT NULL, total numeric(10,2) NOT NULL, customer_id bigint NOT NULL REFERENCES customers(id));`
+
+</details>
+
+### 3. Finish the library
+
+In the empty playground, after the given statements, create `members` and `loans` with the right foreign keys, insert one member and one loan, and write a query that joins all four tables.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT NOT NULL, city TEXT, joined TEXT);
+CREATE TABLE loans (
+  id INTEGER PRIMARY KEY,
+  book_id INTEGER NOT NULL REFERENCES books(id),
+  member_id INTEGER NOT NULL REFERENCES members(id),
+  loaned TEXT NOT NULL, returned TEXT
+);
+INSERT INTO members (name, city, joined) VALUES ('Mitu Akter', 'Rajshahi', '2026-12-01');
+INSERT INTO loans (book_id, member_id, loaned) VALUES (1, 1, '2026-12-20');
+SELECT m.name, b.title, a.name AS author, l.loaned
+FROM loans l JOIN members m ON m.id = l.member_id
+JOIN books b ON b.id = l.book_id JOIN authors a ON a.id = b.author_id;
+```
+
+</details>
+
+## Build: the library schema in both databases
+
+On your own MySQL and PostgreSQL (from **Basics 6**), write a `schema.sql` for each that creates all four library tables with proper types, automatic ids and foreign keys. Load a few rows into each. Note every line that had to differ between the two files; **SQL 16** collects these differences.

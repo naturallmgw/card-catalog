@@ -1,0 +1,204 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Grouping and aggregates"
+track: s
+module: s5
+meta: "about 50 minutes · works in MySQL, PostgreSQL and SQLite · live playground · 5 challenges · 5-question quiz · 3 exercises"
+lede: "Aggregates turn many rows into one number: how many loans, the average time out, the most recent date. GROUP BY does that per group: per member, per genre, per month. Learn COUNT, SUM, AVG, MIN and MAX, the difference between WHERE and HAVING, why COUNT(*) and COUNT(column) give different answers, and the rule behind MySQL's ONLY_FULL_GROUP_BY error."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="s5-group" wide caption="GROUP BY sorts the surviving rows into piles, one per genre. Each aggregate then boils a pile down to one value. HAVING filters the finished groups, just as WHERE filtered the rows before grouping." />
+
+Three ideas carry this lesson:
+
+1. **An aggregate turns a set of values into one value.** Without GROUP BY, the whole table is one group and you get one row.
+2. **GROUP BY makes one output row per group.** Every column in SELECT must either be grouped by or be inside an aggregate.
+3. **WHERE filters rows, HAVING filters groups.** WHERE runs before grouping and can't see aggregates; HAVING runs after and can.
+
+## The five aggregates
+
+```sql
+SELECT COUNT(*)            AS loans,         -- 15 rows
+       COUNT(returned)     AS returned,      -- 8: COUNT(column) skips NULLs
+       COUNT(DISTINCT member_id) AS members, -- 5 different members
+       MIN(loaned)         AS first_loan,
+       MAX(loaned)         AS last_loan
+FROM loans;
+
+SELECT SUM(copies), AVG(year) FROM books;
+```
+
+| Function | Gives | NULLs |
+|---|---|---|
+| `COUNT(*)` | number of rows | counted |
+| `COUNT(col)` | number of non-NULL values | skipped |
+| `COUNT(DISTINCT col)` | number of different non-NULL values | skipped |
+| `SUM(col)` | total | skipped; SUM of no rows is NULL, not 0 |
+| `AVG(col)` | mean | skipped, so they don't drag the average down |
+| `MIN(col)`, `MAX(col)` | smallest, largest | skipped |
+
+`SUM` over zero rows is NULL. If you want 0, write `COALESCE(SUM(x), 0)`.
+
+## GROUP BY
+
+```sql
+SELECT member_id, COUNT(*) AS loans
+FROM loans
+GROUP BY member_id;
+```
+
+One row per member who has loans. Group by several columns to get one row per combination:
+
+```sql
+SELECT m.city, b.genre, COUNT(*) AS loans
+FROM loans l
+JOIN members m ON m.id = l.member_id
+JOIN books b   ON b.id = l.book_id
+GROUP BY m.city, b.genre;
+```
+
+### The rule, and ONLY_FULL_GROUP_BY
+
+Each output row stands for a whole group, so every selected column must have **one value per group**: either it's in the GROUP BY, or it's inside an aggregate.
+
+```sql
+SELECT genre, title, COUNT(*)   -- which title? A genre has many
+FROM books GROUP BY genre;
+```
+
+PostgreSQL refuses this ("column books.title must appear in the GROUP BY clause or be used in an aggregate function"). MySQL 5.7 and later refuses it too, because `ONLY_FULL_GROUP_BY` is on by default. Old MySQL, and SQLite, return a value from some row in the group, which looks like it works and silently gives arbitrary answers. Don't rely on it.
+
+The exception both allow: if you group by a table's primary key, you may select other columns of that table, because they're determined by the key.
+
+```sql
+SELECT m.id, m.name, COUNT(*) FROM members m JOIN loans l ON l.member_id = m.id GROUP BY m.id;
+```
+
+## WHERE versus HAVING
+
+```sql
+SELECT genre, COUNT(*) AS n
+FROM books
+WHERE year > 1900            -- rows: drop old books first
+GROUP BY genre
+HAVING COUNT(*) > 1;         -- groups: keep genres with more than one
+```
+
+- `WHERE COUNT(*) > 1` is an error: groups don't exist yet when WHERE runs.
+- Filter in WHERE whenever you can. Fewer rows to group means less work.
+
+## Conditional counting
+
+Put a CASE inside an aggregate to count or sum only some rows:
+
+```sql
+SELECT member_id,
+       COUNT(*) AS loans,
+       SUM(CASE WHEN returned IS NULL THEN 1 ELSE 0 END) AS out_now
+FROM loans GROUP BY member_id;
+```
+
+PostgreSQL and SQLite also have `COUNT(*) FILTER (WHERE returned IS NULL)`, which reads better.
+
+<Callout kind="tip" title="Grouping by an expression">
+You can group by anything you can compute: <code>GROUP BY strftime('%Y-%m', loaned)</code> for loans per month (MySQL: <code>DATE_FORMAT(loaned, '%Y-%m')</code>; PostgreSQL: <code>date_trunc('month', loaned)</code>). Select the same expression so the output says which month each row is.
+</Callout>
+
+## Try it
+
+Loans per genre, with the average days out for returned loans:
+
+<Sql title="Loans per genre" sql={`SELECT b.genre,
+       COUNT(*) AS loans,
+       COUNT(l.returned) AS returned,
+       ROUND(AVG(julianday(l.returned) - julianday(l.loaned)), 1) AS avg_days
+FROM loans l
+JOIN books b ON b.id = l.book_id
+GROUP BY b.genre
+ORDER BY loans DESC;`} />
+
+Science fiction's average is NULL: neither of its two loans has come back, so AVG has no values. Then try loans per member with `HAVING COUNT(*) >= 3`, and loans per month.
+
+## Challenges
+
+<SqlCh ask="Count the books in each genre. Return the genre and the count." sol={`SELECT genre, COUNT(*) FROM books GROUP BY genre;`} start={`SELECT genre FROM books;`} />
+
+<SqlCh ask="For each member_id in loans, show how many loans they have and how many are still out." sol={`SELECT member_id, COUNT(*), SUM(CASE WHEN returned IS NULL THEN 1 ELSE 0 END) FROM loans GROUP BY member_id;`} start={`SELECT member_id, COUNT(*) FROM loans GROUP BY member_id;`} />
+
+<SqlCh ask="List the member names with 3 or more loans, with their count." sol={`SELECT m.name, COUNT(*) FROM loans l JOIN members m ON m.id = l.member_id GROUP BY m.id, m.name HAVING COUNT(*) >= 3;`} start={`SELECT m.name, COUNT(*)
+FROM loans l JOIN members m ON m.id = l.member_id
+GROUP BY m.id, m.name;`} />
+
+<SqlCh ask="Find the earliest and latest publication year in each genre that has more than one book. Return genre, earliest, latest." sol={`SELECT genre, MIN(year), MAX(year) FROM books GROUP BY genre HAVING COUNT(*) > 1;`} start={`SELECT genre, MIN(year), MAX(year) FROM books GROUP BY genre;`} />
+
+<SqlCh ask="Count the loans started in each month (as 'YYYY-MM'). Return the month and the count." sol={`SELECT strftime('%Y-%m', loaned), COUNT(*) FROM loans GROUP BY strftime('%Y-%m', loaned);`} start={`SELECT loaned FROM loans;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["loans has 15 rows and 7 have returned = NULL. What is COUNT(returned)?", ["15", "7", "8", "NULL"], 2, "COUNT(column) counts non-NULL values: 15 − 7 = 8."],
+  ["Which is an error?", ["WHERE year > 1900 … GROUP BY genre", "GROUP BY genre HAVING COUNT(*) > 1", "WHERE COUNT(*) > 1 GROUP BY genre", "SELECT genre, COUNT(*) … GROUP BY genre"], 2, "Aggregates aren't available in WHERE, because WHERE runs before grouping. Use HAVING."],
+  ["SELECT genre, title, COUNT(*) FROM books GROUP BY genre. What does PostgreSQL do?", ["Returns the first title", "Returns all titles joined", "Refuses: title is neither grouped nor aggregated", "Ignores title"], 2, "Each group has many titles, so title has no single value per group. MySQL with ONLY_FULL_GROUP_BY refuses too."],
+  ["What does SUM(copies) return over zero rows?", ["0", "NULL", "An error", "1"], 1, "Aggregates other than COUNT return NULL over no rows. Wrap in COALESCE(SUM(copies), 0) for 0."],
+  ["Why does AVG(days) ignore unreturned loans?", ["AVG skips NULLs", "AVG skips zeros", "It doesn't", "Because of GROUP BY"], 0, "Unreturned loans have NULL days, and every aggregate except COUNT(*) skips NULLs."],
+]} />
+
+## Exercises
+
+### 1. Loans per member, including Sam
+
+Write a query that lists every member with their number of loans, including Sam Lee with 0.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT m.name, COUNT(l.id) AS loans
+FROM members m
+LEFT JOIN loans l ON l.member_id = m.id
+GROUP BY m.id, m.name
+ORDER BY loans DESC;
+```
+
+`COUNT(l.id)` rather than `COUNT(*)`: Sam's row has NULL in every loans column, so `COUNT(*)` would say 1. **SQL 6** explains LEFT JOIN.
+
+</details>
+
+### 2. Most borrowed genres
+
+Find the genre with the most loans, and say what goes wrong if two genres tie and you use `LIMIT 1`.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT b.genre, COUNT(*) AS loans
+FROM loans l JOIN books b ON b.id = l.book_id
+GROUP BY b.genre ORDER BY loans DESC LIMIT 1;
+```
+
+Fiction, with 9. With a tie, `LIMIT 1` picks one arbitrarily and hides the other. To return all leaders, compare with the maximum: `HAVING COUNT(*) = (SELECT MAX(n) FROM (SELECT COUNT(*) AS n FROM loans l JOIN books b ON b.id = l.book_id GROUP BY b.genre))`, or use `RANK()` (**SQL 14**).
+
+</details>
+
+### 3. Spot the bug
+
+A report "average copies per genre, only counting books after 1950" is written as `SELECT genre, AVG(copies) FROM books GROUP BY genre HAVING year > 1950`. What's wrong?
+
+<details>
+<summary>Show the answer</summary>
+
+`year` isn't a group-level value, so HAVING can't test it (PostgreSQL refuses; SQLite quietly tests one arbitrary row's year). The filter is about rows, so it belongs in WHERE: `SELECT genre, AVG(copies) FROM books WHERE year > 1950 GROUP BY genre`.
+
+</details>
+
+## Build: loans per member and the most borrowed genres
+
+Add a small dashboard to `library.sql`: total loans, loans out now, loans per member (including members with none), loans per genre with average days out, loans per month, and the members with three or more loans. Make each query's columns readable with aliases.

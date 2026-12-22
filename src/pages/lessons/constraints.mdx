@@ -1,0 +1,209 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Constraints"
+track: s
+module: s10
+meta: "about 45 minutes · MySQL and PostgreSQL side by side · live playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Constraints are rules the database enforces on every insert and update, whatever program is writing. NOT NULL, UNIQUE, CHECK, DEFAULT, PRIMARY KEY and FOREIGN KEY turn assumptions in your head into guarantees in the data. Learn each one, choose what happens to child rows when a parent is deleted, and build a schema that simply refuses bad data."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const STRICT = `CREATE TABLE s_members (
+  id    INTEGER PRIMARY KEY,
+  name  TEXT NOT NULL CHECK (length(trim(name)) > 0),
+  email TEXT UNIQUE,
+  city  TEXT DEFAULT 'Dhaka'
+);
+CREATE TABLE s_books (
+  id     INTEGER PRIMARY KEY,
+  title  TEXT NOT NULL,
+  copies INTEGER NOT NULL DEFAULT 1 CHECK (copies >= 0)
+);
+CREATE TABLE s_loans (
+  id        INTEGER PRIMARY KEY,
+  book_id   INTEGER NOT NULL REFERENCES s_books(id) ON DELETE RESTRICT,
+  member_id INTEGER NOT NULL REFERENCES s_members(id) ON DELETE CASCADE,
+  loaned    TEXT NOT NULL,
+  returned  TEXT,
+  CHECK (returned IS NULL OR returned >= loaned)
+);
+INSERT INTO s_members (id, name, email) VALUES (1, 'Ayesha Rahman', 'ayesha@example.com'), (2, 'Tanvir Hasan', 'tanvir@example.com');
+INSERT INTO s_books (id, title, copies) VALUES (1, 'Beloved', 2), (2, 'Gitanjali', 1);
+INSERT INTO s_loans (book_id, member_id, loaned) VALUES (1, 1, '2026-12-01'), (2, 2, '2026-12-05');`;
+
+## The picture
+
+<Fig name="s10-guards" wide caption="Every change passes the table's rules on the way in. A row that breaks any rule is refused with an error, and nothing is stored. Only rows that pass every rule get in." />
+
+Three ideas carry this lesson:
+
+1. **A constraint is a rule the database checks for you.** Every program that writes to the table, including the one written next year by someone else, is held to it.
+2. **Each kind guards something different**: presence (NOT NULL), uniqueness (UNIQUE, PRIMARY KEY), valid values (CHECK) and valid references (FOREIGN KEY).
+3. **Foreign keys decide what happens on delete.** Refuse it, cascade it, or set the child's link to NULL. Choose on purpose.
+
+## NOT NULL and DEFAULT
+
+```sql
+title  TEXT NOT NULL,                 -- must be given
+copies INTEGER NOT NULL DEFAULT 1,    -- given, or 1
+joined DATE DEFAULT CURRENT_DATE      -- MySQL 8.0.13+: DEFAULT (CURRENT_DATE)
+```
+
+Make a column NOT NULL unless "unknown" is a real state for it. NULL-able columns spread NULL-handling into every query that touches them. `DEFAULT` fills in a value when an INSERT doesn't mention the column; it does nothing when the INSERT explicitly says NULL.
+
+## UNIQUE and PRIMARY KEY
+
+```sql
+email TEXT UNIQUE,
+UNIQUE (book_id, member_id, loaned)   -- the combination must be unique
+```
+
+- A table has one PRIMARY KEY (unique and not NULL) and as many UNIQUE constraints as you need.
+- Every UNIQUE constraint creates an index behind the scenes.
+- NULLs and UNIQUE: two NULL emails don't clash in PostgreSQL, MySQL or SQLite, because NULL isn't equal to NULL. PostgreSQL 15+ can say `UNIQUE NULLS NOT DISTINCT` to allow only one.
+
+## CHECK
+
+```sql
+copies INTEGER CHECK (copies >= 0),
+rating INTEGER CHECK (rating BETWEEN 1 AND 5),
+CHECK (returned IS NULL OR returned >= loaned)   -- a rule across two columns
+```
+
+A CHECK passes when its condition is TRUE **or UNKNOWN**. So `CHECK (copies >= 0)` lets NULL through; add NOT NULL if you need both. MySQL ignored CHECK constraints until 8.0.16, so older MySQL schemas often have CHECKs that were never enforced.
+
+## FOREIGN KEY and what happens on delete
+
+```sql
+member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+book_id   INTEGER NOT NULL REFERENCES books(id)   ON DELETE RESTRICT
+```
+
+| Action | When the parent row is deleted (or its key changed) |
+|---|---|
+| `RESTRICT` / `NO ACTION` (default) | Refuse, while child rows still point at it |
+| `CASCADE` | Delete (or update) the child rows too |
+| `SET NULL` | Set the child's foreign key to NULL |
+| `SET DEFAULT` | Set it to its default (not in MySQL's InnoDB) |
+
+Pick by meaning. Deleting a member might cascade to their reading-list rows, but deleting a book that appears in loan history should be refused: history matters. `ON UPDATE CASCADE` follows a parent key that changes, which is rare with surrogate keys.
+
+- MySQL's InnoDB enforces foreign keys; the old MyISAM engine silently ignored them.
+- SQLite enforces them only after `PRAGMA foreign_keys = ON`, which the playgrounds on this site switch on.
+- A foreign key column usually needs an index for fast joins and fast checks on delete. MySQL creates one automatically; PostgreSQL doesn't.
+
+## Naming constraints
+
+Give constraints names so error messages and later changes are readable:
+
+```sql
+CONSTRAINT copies_not_negative CHECK (copies >= 0),
+CONSTRAINT loans_member_fk FOREIGN KEY (member_id) REFERENCES members(id)
+
+ALTER TABLE books ADD CONSTRAINT year_sensible CHECK (year <= 2100);
+ALTER TABLE books DROP CONSTRAINT year_sensible;      -- MySQL 8: DROP CHECK year_sensible
+```
+
+Adding a constraint to a table that already holds rows checks them all, and fails if any break it. Clean the data first.
+
+<Callout kind="core" title="Why not check it in the app?">
+Do both. App checks give friendly messages; database constraints are the last line of defence. Bugs, scripts, imports and other services all bypass your app's checks, and two requests racing each other can both pass an app check that only the database can enforce atomically, such as "email must be unique".
+</Callout>
+
+## Try it
+
+The playground adds three strict tables, `s_members`, `s_books` and `s_loans`. Each statement below breaks a different rule. Run them one at a time (delete the others), read each error, and predict the next.
+
+<Sql title="Rules that refuse bad data" setup={STRICT} sql={`INSERT INTO s_members (name, email) VALUES ('Nusrat Jahan', 'ayesha@example.com');`} errorok />
+
+```sql
+INSERT INTO s_members (name) VALUES ('   ');                                  -- CHECK on name
+UPDATE s_books SET copies = -1 WHERE id = 2;                                  -- CHECK on copies
+INSERT INTO s_loans (book_id, member_id, loaned) VALUES (99, 1, '2026-12-22');-- FOREIGN KEY
+INSERT INTO s_loans (book_id, member_id, loaned, returned)
+  VALUES (2, 1, '2026-12-22', '2026-12-01');                                  -- returned before loaned
+DELETE FROM s_books WHERE id = 1;                                             -- RESTRICT: loans exist
+DELETE FROM s_members WHERE id = 1;  SELECT * FROM s_loans;                   -- CASCADE: her loan goes too
+INSERT INTO s_members (name) VALUES ('Sam Lee');  SELECT * FROM s_members;    -- DEFAULT city
+```
+
+## Challenges
+
+<SqlCh setup={STRICT} ask="Delete Tanvir (member 2) from s_members. ON DELETE CASCADE should remove his loan too. The check counts the loans left." sol={`DELETE FROM s_members WHERE id = 2;`} check={`SELECT COUNT(*) FROM s_loans;`} start={`SELECT * FROM s_loans;`} />
+
+<SqlCh blank ask="Create a table ratings with member_id and book_id (integers, both required), stars (integer, required, between 1 and 5), and make each member rate each book at most once. Then insert (1, 1, 5). The check reads the table." sol={`CREATE TABLE ratings (
+  member_id INTEGER NOT NULL,
+  book_id INTEGER NOT NULL,
+  stars INTEGER NOT NULL CHECK (stars BETWEEN 1 AND 5),
+  PRIMARY KEY (member_id, book_id)
+);
+INSERT INTO ratings VALUES (1, 1, 5);`} check={`SELECT * FROM ratings;`} start={`CREATE TABLE ratings (
+  
+);`} />
+
+<SqlCh setup={STRICT} ask="Add a new member 'Rafi Ahmed' without giving a city, so the default applies. The check shows his name and city." sol={`INSERT INTO s_members (name) VALUES ('Rafi Ahmed');`} check={`SELECT name, city FROM s_members WHERE name = 'Rafi Ahmed';`} start={`INSERT INTO s_members (name, city) VALUES ('Rafi Ahmed', NULL);`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Which constraint stops two members sharing an email address?", ["NOT NULL", "CHECK", "UNIQUE", "DEFAULT"], 2, "UNIQUE refuses a second row with the same value (NULLs aside)."],
+  ["CHECK (copies >= 0) on a nullable column. Is NULL allowed?", ["No", "Yes: a CHECK passes when its condition is TRUE or UNKNOWN", "Only in MySQL", "Only with DEFAULT"], 1, "NULL >= 0 is UNKNOWN, and CHECK only refuses FALSE. Add NOT NULL to forbid NULLs."],
+  ["A loans.book_id foreign key has ON DELETE RESTRICT. What happens when you delete a book that has loans?", ["The loans are deleted", "The loans' book_id becomes NULL", "The delete is refused", "Nothing; it's allowed"], 2, "RESTRICT refuses to delete a parent while children still reference it."],
+  ["An INSERT explicitly gives NULL for a column with DEFAULT 'Dhaka'. What is stored?", ["'Dhaka'", "NULL", "An error", "An empty string"], 1, "DEFAULT only applies when the column is left out of the INSERT. An explicit NULL is stored as NULL (unless the column is NOT NULL, which then refuses it)."],
+  ["Why keep constraints in the database if the app already validates input?", ["It's faster", "Other programs, imports, bugs and racing requests bypass app checks", "Apps can't validate", "It's required by SQL"], 1, "The database is the one place every write goes through, and it can enforce rules atomically."],
+]} />
+
+## Exercises
+
+### 1. Write the rules
+
+For a `bookings` table (room_id, starts_at, ends_at, guests, status), write constraints so that: every column is required; guests is 1 to 6; the end is after the start; status is one of 'held', 'paid', 'cancelled'.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+CREATE TABLE bookings (
+  id        INTEGER PRIMARY KEY,
+  room_id   INTEGER NOT NULL REFERENCES rooms(id),
+  starts_at TEXT NOT NULL,
+  ends_at   TEXT NOT NULL,
+  guests    INTEGER NOT NULL CHECK (guests BETWEEN 1 AND 6),
+  status    TEXT NOT NULL CHECK (status IN ('held', 'paid', 'cancelled')),
+  CHECK (ends_at > starts_at)
+);
+```
+
+Stopping two bookings for the same room from overlapping needs more than a CHECK; PostgreSQL's exclusion constraints do it (**Design 6**).
+
+</details>
+
+### 2. Choose the delete rules
+
+For each foreign key, choose CASCADE, RESTRICT or SET NULL: (a) `order_lines.order_id` → orders; (b) `orders.customer_id` → customers; (c) `employees.manager_id` → employees; (d) `photos.album_id` → albums, where photos can exist outside albums.
+
+<details>
+<summary>Show the answer</summary>
+
+(a) CASCADE: lines are part of the order. (b) RESTRICT: don't lose order history; anonymise the customer instead. (c) SET NULL, or RESTRICT and reassign reports first. (d) SET NULL: the photo survives, just not in an album.
+
+</details>
+
+### 3. Find the hole
+
+A schema has `CHECK (returned >= loaned)` on loans. A loan with `returned` NULL is inserted. A bug later sets `loaned` to NULL too. Which rules catch what?
+
+<details>
+<summary>Show the answer</summary>
+
+The CHECK passes both times (NULL makes it UNKNOWN). Only `loaned NOT NULL` would catch the bug. Lesson: CHECK constraints need NOT NULL beside them when NULL isn't a valid state.
+
+</details>
+
+## Build: a schema that rejects a bad loan
+
+Write the library schema with every constraint you can justify: NOT NULL where it belongs, UNIQUE emails, CHECKs on copies, years and dates, and foreign keys with chosen delete rules. Then write ten INSERT, UPDATE and DELETE statements that should fail, run them, and record each error. Keep the file; **SQL 11** loads data into it.

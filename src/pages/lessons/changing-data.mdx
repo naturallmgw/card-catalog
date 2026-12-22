@@ -1,0 +1,210 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Changing data"
+track: s
+module: s11
+meta: "about 50 minutes · MySQL, PostgreSQL and SQLite compared · live playground · 5 challenges · 5-question quiz · 3 exercises"
+lede: "Reading data is safe; changing it isn't. Learn INSERT for one row, many rows and rows copied from a query; UPDATE and DELETE, and the habit that stops you changing every row by accident; upserts that insert or update in one statement; and RETURNING, which hands back the rows you just changed. You'll import a batch of books and fix the typos safely."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="s11-change" wide caption="Three statements change a table: UPDATE changes values in rows that match, DELETE removes rows that match, INSERT adds new ones. An upsert inserts a row, or updates it if its key is already there." />
+
+Three ideas carry this lesson:
+
+1. **UPDATE and DELETE act on every row their WHERE matches.** With no WHERE, that's every row in the table. Run the WHERE as a SELECT first.
+2. **Name your columns in INSERT.** `INSERT INTO t (a, b) VALUES …` keeps working when columns are added or reordered.
+3. **An upsert is one atomic statement.** "Insert if new, otherwise update" written as two statements can race; the database's upsert can't.
+
+## INSERT
+
+```sql
+-- One row, columns named
+INSERT INTO books (title, author_id, year, genre, copies)
+VALUES ('Ice Candy Man', NULL, 1988, 'Fiction', 1);
+
+-- Several rows at once: one statement, much faster than many
+INSERT INTO members (name, city, joined) VALUES
+  ('Mitu Akter', 'Rajshahi', '2026-12-01'),
+  ('Joy Das',    'Barishal', '2026-12-03');
+
+-- Rows copied from a query
+INSERT INTO archived_loans (id, book_id, member_id, loaned, returned)
+SELECT id, book_id, member_id, loaned, returned FROM loans WHERE returned < '2026-10-01';
+```
+
+Columns you leave out get their DEFAULT, or NULL, or an automatic id. Text must be quoted, and a quote inside text is doubled: `'Sultana''s Dream'`.
+
+## UPDATE
+
+```sql
+UPDATE books SET copies = copies + 1 WHERE id = 1;
+UPDATE members SET city = 'Khulna', joined = '2025-09-02' WHERE name = 'Sam Lee';
+```
+
+`SET` can use the row's current values (`copies + 1`), constants and expressions. Every row matching the WHERE is changed.
+
+## DELETE
+
+```sql
+DELETE FROM loans WHERE id = 15;
+DELETE FROM loans WHERE returned < '2026-10-01';
+```
+
+<Callout kind="warn" title="The habit that saves you">
+Before running an UPDATE or DELETE, run the same WHERE as a SELECT and check the rows and the count. Then, on a real database, run the change inside a transaction (<code>BEGIN; … ;</code>), check the "rows affected" number, and only then <code>COMMIT</code>. MySQL's <code>--safe-updates</code> mode refuses UPDATE and DELETE without a key in the WHERE, which is a good idea for interactive sessions.
+</Callout>
+
+### Changing rows based on another table
+
+```sql
+-- PostgreSQL and SQLite: UPDATE … FROM
+UPDATE books SET genre = 'Classic'
+FROM authors
+WHERE authors.id = books.author_id AND authors.born < 1900;
+
+-- MySQL: UPDATE with a JOIN
+UPDATE books JOIN authors ON authors.id = books.author_id
+SET books.genre = 'Classic' WHERE authors.born < 1900;
+
+-- Works everywhere: a subquery
+UPDATE books SET genre = 'Classic'
+WHERE author_id IN (SELECT id FROM authors WHERE born < 1900);
+```
+
+## Upserts
+
+"Add this book; if its id already exists, update it instead":
+
+```sql
+-- PostgreSQL and SQLite
+INSERT INTO books (id, title, year, genre, copies) VALUES (5, 'Gitanjali', 1910, 'Poetry', 3)
+ON CONFLICT (id) DO UPDATE SET copies = excluded.copies;
+
+-- MySQL
+INSERT INTO books (id, title, year, genre, copies) VALUES (5, 'Gitanjali', 1910, 'Poetry', 3)
+ON DUPLICATE KEY UPDATE copies = VALUES(copies);          -- 8.0.20+: AS new … copies = new.copies
+```
+
+- The conflict is detected by a PRIMARY KEY or UNIQUE constraint. No constraint, no upsert.
+- `excluded` (PostgreSQL, SQLite) is the row you tried to insert.
+- `ON CONFLICT DO NOTHING` (MySQL: `INSERT IGNORE`, which ignores other errors too) skips duplicates silently.
+- `REPLACE INTO` in MySQL and SQLite deletes the old row and inserts a new one. That fires delete triggers and cascades, which is rarely what you want.
+
+## RETURNING
+
+PostgreSQL and SQLite (and MariaDB) can hand back the rows a change produced, including automatic ids, in the same statement:
+
+```sql
+INSERT INTO members (name, city) VALUES ('Mitu Akter', 'Rajshahi') RETURNING id;
+UPDATE books SET copies = copies - 1 WHERE id = 7 AND copies > 0 RETURNING id, copies;
+DELETE FROM loans WHERE returned < '2026-10-01' RETURNING *;
+```
+
+In MySQL, use `LAST_INSERT_ID()` after an insert, or the id your database library reports.
+
+## Bulk loading
+
+For thousands of rows, multi-row INSERTs in a transaction are fine. For millions, use the loader: `LOAD DATA INFILE` in MySQL, `COPY` (or psql's `\copy`) in PostgreSQL, `.import` in the sqlite3 shell. They're often ten to a hundred times faster than INSERT statements.
+
+## Try it
+
+A batch of new books arrives with mistakes. Run the import, look at it, then fix it.
+
+<Sql title="Import, check, fix" sql={`INSERT INTO books (title, author_id, year, genre, copies) VALUES
+  ('Ice Candy Man', NULL, 1988, 'fiction', 1),
+  ('The Earthsea Quartet', 4, 1993, 'Fantasy', 0),
+  ('Padma Nadir Majhi', NULL, 1936, 'Fiction ', 2);
+SELECT id, title, genre, '[' || genre || ']' AS shown, copies FROM books WHERE id > 17;`} />
+
+The genres have a lowercase "fiction" and a trailing space in "Fiction ", and one book has 0 copies. Fix them, checking with SELECT first:
+
+```sql
+SELECT id, genre FROM books WHERE genre <> TRIM(genre) OR genre = 'fiction';
+UPDATE books SET genre = 'Fiction' WHERE TRIM(LOWER(genre)) = 'fiction';
+UPDATE books SET copies = 1 WHERE copies = 0;
+SELECT genre, COUNT(*) FROM books GROUP BY genre;
+```
+
+## Challenges
+
+<SqlCh ask="Add a member named 'Mitu Akter' from 'Rajshahi' who joined on '2026-12-01'. The check reads members." sol={`INSERT INTO members (name, city, joined) VALUES ('Mitu Akter', 'Rajshahi', '2026-12-01');`} check={`SELECT name, city, joined FROM members ORDER BY id;`} start={`INSERT INTO members ...;`} />
+
+<SqlCh ask="Loan 9 (A Wizard of Earthsea) came back on 2026-12-20. Record it, and change nothing else. The check reads every loan." sol={`UPDATE loans SET returned = '2026-12-20' WHERE id = 9;`} check={`SELECT id, returned FROM loans ORDER BY id;`} start={`UPDATE loans SET returned = '2026-12-20';`} />
+
+<SqlCh ask="The library buys one more copy of every poetry book. Update them. The check lists poetry titles and copies." sol={`UPDATE books SET copies = copies + 1 WHERE genre = 'Poetry';`} check={`SELECT title, copies FROM books WHERE genre = 'Poetry' ORDER BY id;`} start={`UPDATE books SET copies = ...;`} />
+
+<SqlCh ask="Upsert book 5 with 4 copies: if id 5 exists, set its copies to 4. Use INSERT … ON CONFLICT. The check reads book 5." sol={`INSERT INTO books (id, title, year, genre, copies) VALUES (5, 'Gitanjali', 1910, 'Poetry', 4)
+ON CONFLICT (id) DO UPDATE SET copies = excluded.copies;`} check={`SELECT id, title, copies FROM books WHERE id = 5;`} start={`INSERT INTO books (id, title, year, genre, copies) VALUES (5, 'Gitanjali', 1910, 'Poetry', 4);`} />
+
+<SqlCh ask="Copy every returned loan into a new table old_loans (create it with CREATE TABLE … AS SELECT). The check counts its rows." sol={`CREATE TABLE old_loans AS SELECT * FROM loans WHERE returned IS NOT NULL;`} check={`SELECT COUNT(*) FROM old_loans;`} start={`CREATE TABLE old_loans AS SELECT ...;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What does UPDATE books SET copies = 0 do?", ["Nothing, without WHERE", "Sets copies to 0 in every row", "Errors", "Updates the first row"], 1, "No WHERE means every row. Always check the WHERE with a SELECT first."],
+  ["How do you write the title Sultana's Dream as a SQL string?", ["'Sultana's Dream'", "'Sultana''s Dream'", "\"Sultana's Dream\"", "Sultana\\'s Dream"], 1, "A single quote inside a single-quoted string is doubled. (MySQL also accepts a backslash, but doubling works everywhere.)"],
+  ["What makes an upsert detect 'already exists'?", ["Any matching title", "A PRIMARY KEY or UNIQUE constraint", "The WHERE clause", "A trigger"], 1, "ON CONFLICT and ON DUPLICATE KEY rely on a unique constraint to find the clash."],
+  ["What does RETURNING id do after an INSERT in PostgreSQL?", ["Returns the number of rows", "Returns the new rows' ids in the same statement", "Rolls back", "Returns the previous ids"], 1, "RETURNING gives back columns of the changed rows, including generated ids."],
+  ["Why prefer INSERT … ON CONFLICT over 'SELECT, then INSERT or UPDATE' in app code?", ["It's shorter", "It's a single atomic statement, so two requests can't race", "It's faster to type", "It works without keys"], 1, "Two requests can both SELECT, see nothing, and both INSERT. The upsert handles the clash inside the database."],
+]} />
+
+## Exercises
+
+### 1. Safe delete
+
+Write the steps to delete every loan returned before 1 October 2026 on a real PostgreSQL server, safely.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT COUNT(*) FROM loans WHERE returned < '2026-10-01';   -- expect 3
+BEGIN;
+DELETE FROM loans WHERE returned < '2026-10-01';             -- reports DELETE 3
+SELECT COUNT(*) FROM loans;                                   -- 12
+COMMIT;                                                       -- or ROLLBACK if anything looks wrong
+```
+
+On a real system, copy the rows to an archive table first.
+
+</details>
+
+### 2. Lend the last copy safely
+
+Write one statement that takes a copy of book 7 only if one is available, and say how the app knows whether it worked.
+
+<details>
+<summary>Show the answer</summary>
+
+`UPDATE books SET copies = copies - 1 WHERE id = 7 AND copies > 0;` The database reports how many rows changed: 1 means the copy was taken, 0 means none was left. In PostgreSQL or SQLite, add `RETURNING copies` to get the new count. Then insert the loan in the same transaction.
+
+</details>
+
+### 3. Import from a staging table
+
+New books arrive in a table `incoming(title, author_name, year)`. Write an INSERT … SELECT that adds them to `books`, looking up `author_id` by name (NULL if unknown).
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+INSERT INTO books (title, author_id, year, genre, copies)
+SELECT i.title, a.id, i.year, 'Fiction', 1
+FROM incoming i
+LEFT JOIN authors a ON a.name = i.author_name;
+```
+
+LEFT JOIN keeps books whose author isn't in `authors`, with a NULL `author_id`.
+
+</details>
+
+## Build: import a batch and fix the typos safely
+
+Make an `incoming` table with ten books, some with mistakes: stray spaces, wrong case, impossible years, duplicate titles. Write SELECTs that find each kind of problem, UPDATEs that fix them, and an INSERT … SELECT that moves the clean rows into `books`, all inside one transaction you can roll back.

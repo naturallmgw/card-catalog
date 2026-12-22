@@ -1,0 +1,206 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Filtering rows"
+track: s
+module: s2
+meta: "about 45 minutes · works in MySQL, PostgreSQL and SQLite · live playground · 5 challenges · 5-question quiz · 3 exercises"
+lede: "WHERE keeps the rows you want and drops the rest. Learn comparisons, AND, OR and NOT, IN and BETWEEN, pattern matching with LIKE, and the IS NULL test. Along the way you'll meet three-valued logic, the rule that makes NULL behave so strangely, and learn the handful of habits that keep filters correct."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="s2-logic" wide caption="SQL has three truth values: TRUE, FALSE and UNKNOWN. Anything compared with NULL is UNKNOWN, and AND, OR and NOT follow these tables. WHERE keeps a row only when its condition comes out TRUE." />
+
+Three ideas carry this lesson:
+
+1. **WHERE is a test applied to each row.** Rows where the test is true stay; the rest are dropped before anything else happens.
+2. **Combine tests with AND, OR and NOT, and use brackets.** `AND` binds tighter than `OR`, which surprises everyone once.
+3. **NULL makes a test UNKNOWN, and UNKNOWN isn't TRUE.** Use `IS NULL` and `IS NOT NULL` to test for missing values.
+
+## Comparisons
+
+```sql
+SELECT title, year FROM books WHERE year < 1950;
+```
+
+| Operator | Means | Example |
+|---|---|---|
+| `=` | equal | `genre = 'Poetry'` |
+| `<>` or `!=` | not equal | `genre <> 'Fiction'` |
+| `<`, `<=`, `>`, `>=` | less, greater | `copies >= 2` |
+
+Text goes in **single quotes**: `'Poetry'`. Double quotes mean a *name* (of a column or table) in standard SQL and PostgreSQL. MySQL accepts double quotes for text by default, which is why queries copied from MySQL can break in PostgreSQL.
+
+Dates in the library are stored as ISO text, `'2026-10-02'`, which sorts correctly, so `loaned >= '2026-11-01'` works. In MySQL and PostgreSQL you'd use real `DATE` columns, and the comparison looks the same.
+
+## AND, OR and NOT
+
+```sql
+SELECT title FROM books
+WHERE genre = 'Fiction' AND year > 1980;
+
+SELECT title FROM books
+WHERE genre = 'Poetry' OR genre = 'Romance';
+
+SELECT title FROM books
+WHERE NOT (genre = 'Fiction');
+```
+
+`AND` is done before `OR`, like multiplication before addition. So:
+
+```sql
+-- Means: Poetry, OR (Romance AND before 1900)
+WHERE genre = 'Poetry' OR genre = 'Romance' AND year < 1900
+
+-- Probably what you meant
+WHERE (genre = 'Poetry' OR genre = 'Romance') AND year < 1900
+```
+
+Always put brackets around an `OR` that sits next to an `AND`.
+
+## IN and BETWEEN
+
+```sql
+WHERE genre IN ('Poetry', 'Romance', 'Fantasy')      -- same as three ORs
+WHERE genre NOT IN ('Fiction')
+WHERE year BETWEEN 1960 AND 1979                       -- includes both ends
+```
+
+`BETWEEN a AND b` means `>= a AND <= b`. With dates and times, careful: `BETWEEN '2026-11-01' AND '2026-11-30'` misses anything on 30 November after midnight if the column holds times. A half-open range is safer: `loaned >= '2026-11-01' AND loaned < '2026-12-01'`.
+
+## LIKE and wildcards
+
+`LIKE` matches text against a pattern:
+
+| Pattern | Matches |
+|---|---|
+| `'The%'` | starts with "The" |
+| `'%Dream'` | ends with "Dream" |
+| `'%of%'` | contains "of" |
+| `'_ove%'` | any one character, then "ove…" (Love, Dove) |
+
+```sql
+SELECT name FROM members WHERE name LIKE '%Rahman';
+SELECT title FROM books WHERE title LIKE '%the%';
+```
+
+Case sensitivity differs: PostgreSQL's `LIKE` is case-sensitive (use `ILIKE` for case-insensitive); MySQL's usually isn't, because of its default collation; SQLite's isn't for English letters. To match a literal `%` or `_`, escape it: `LIKE '100\%' ESCAPE '\'`.
+
+A pattern that starts with `%` can't use a normal index, because the index is sorted from the first letter. **SQL 15** shows why; **Design 5** shows full-text search for real searching.
+
+## NULL and three-valued logic
+
+A comparison with NULL is neither true nor false. It's **UNKNOWN**:
+
+```sql
+SELECT * FROM loans WHERE returned = NULL;      -- no rows, ever
+SELECT * FROM loans WHERE returned IS NULL;     -- the 7 books still out
+SELECT * FROM loans WHERE returned IS NOT NULL; -- the 8 returned loans
+```
+
+The traps that follow from the truth tables:
+
+- `WHERE returned <> '2026-09-14'` skips every unreturned loan, because `NULL <> '2026-09-14'` is UNKNOWN.
+- `WHERE NOT (returned > '2026-10-01')` also skips them. NOT UNKNOWN is UNKNOWN.
+- `x IN (1, 2, NULL)` is TRUE if x is 1, but UNKNOWN (not FALSE) otherwise. And `x NOT IN (1, 2, NULL)` is never TRUE. **SQL 7** shows how this bites with subqueries.
+
+When you want "different from this value, and include missing ones", say so:
+
+```sql
+WHERE returned <> '2026-09-14' OR returned IS NULL
+-- PostgreSQL and SQLite also have: WHERE returned IS DISTINCT FROM '2026-09-14'
+-- MySQL has the NULL-safe equality <=> : WHERE NOT (returned <=> '2026-09-14')
+```
+
+<Callout kind="tip" title="Habits that keep filters correct">
+
+- Bracket every `OR`.
+- Ask "what happens to NULLs?" for every condition on a column that allows them.
+- Use half-open ranges for dates and times.
+- Compare like with like: `year = '1987'` works by quiet conversion, but conversions can stop an index being used.
+
+</Callout>
+
+## Try it
+
+On 22 December 2026, a loan is overdue if it's still out and was taken more than 21 days ago, that is, before 1 December:
+
+<Sql title="Overdue loans" sql={`SELECT id, book_id, member_id, loaned
+FROM loans
+WHERE returned IS NULL
+  AND loaned < '2026-12-01';`} />
+
+Then try: books in two genres with `IN`; books from the 1960s with `BETWEEN`; members whose names contain `an`; loans returned in October.
+
+## Challenges
+
+<SqlCh ask="List the titles of all science fiction books published after 1950." sol={`SELECT title FROM books WHERE genre = 'Science fiction' AND year > 1950;`} start={`SELECT title FROM books WHERE genre = 'Science fiction';`} />
+
+<SqlCh ask="List the titles of books that are Poetry or Romance and were published before 1900." sol={`SELECT title FROM books WHERE (genre = 'Poetry' OR genre = 'Romance') AND year < 1900;`} start={`SELECT title FROM books WHERE genre = 'Poetry' OR genre = 'Romance' AND year < 1900;`} />
+
+<SqlCh ask="Find the members whose names end in 'Ahmed' or 'Rahman'. Return their names." sol={`SELECT name FROM members WHERE name LIKE '%Ahmed' OR name LIKE '%Rahman';`} start={`SELECT name FROM members WHERE name LIKE ...;`} />
+
+<SqlCh ask="List the ids of loans that were NOT returned on 2026-09-14, including loans not returned at all. (Expect 14.)" sol={`SELECT id FROM loans WHERE returned <> '2026-09-14' OR returned IS NULL;`} start={`SELECT id FROM loans WHERE returned <> '2026-09-14';`} />
+
+<SqlCh ask="List the ids and loan dates of loans taken in November 2026, using a half-open range." sol={`SELECT id, loaned FROM loans WHERE loaned >= '2026-11-01' AND loaned < '2026-12-01';`} start={`SELECT id, loaned FROM loans WHERE ...;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["WHERE genre = 'Poetry' OR genre = 'Romance' AND year < 1900 means:", ["(Poetry or Romance) and before 1900", "Poetry, or (Romance before 1900)", "An error", "Poetry and Romance before 1900"], 1, "AND binds tighter than OR. Add brackets to say what you mean."],
+  ["Which finds loans that haven't been returned?", ["returned = NULL", "returned IS NULL", "returned = ''", "returned = 0"], 1, "Only IS NULL tests for a missing value. = NULL is UNKNOWN for every row."],
+  ["What does BETWEEN 10 AND 20 include?", ["10 to 19", "11 to 19", "10 to 20, both ends", "11 to 20"], 2, "BETWEEN includes both ends: it's >= 10 AND <= 20."],
+  ["In PostgreSQL, WHERE title LIKE 'the%' does not find 'The Dispossessed'. Why?", ["LIKE doesn't work on titles", "PostgreSQL's LIKE is case-sensitive; use ILIKE", "% means one character", "The title is too long"], 1, "PostgreSQL's LIKE matches case exactly. ILIKE, or LOWER(title) LIKE 'the%', ignores case."],
+  ["NOT (returned > '2026-10-01') is applied to a loan with returned = NULL. Is the row kept?", ["Yes", "No, because NOT UNKNOWN is UNKNOWN", "Only in MySQL", "It causes an error"], 1, "The comparison is UNKNOWN; NOT keeps it UNKNOWN; WHERE keeps only TRUE rows."],
+]} />
+
+## Exercises
+
+### 1. Overdue, unknown and by name
+
+Write queries for: (a) books whose author is unknown; (b) loans still out that were taken before 1 November; (c) members whose name contains "a" and who joined in 2025; (d) authors born between 1920 and 1940.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT title FROM books WHERE author_id IS NULL;
+SELECT id FROM loans WHERE returned IS NULL AND loaned < '2026-11-01';
+SELECT name FROM members WHERE name LIKE '%a%' AND joined >= '2025-01-01' AND joined < '2026-01-01';
+SELECT name, born FROM authors WHERE born BETWEEN 1920 AND 1940;
+```
+
+(a) Beowulf. (b) Loans 4 and 7. (c) Rafi Ahmed, Maya Chowdhury and Sam Lee: all three 2025 members have an "a" in their names. (d) Toni Morrison, García Márquez, Le Guin, Achebe and Asimov: 5.
+
+</details>
+
+### 2. Spot the NULL bugs
+
+A report says "members who did not borrow on 2026-09-01" and uses `SELECT DISTINCT member_id FROM loans WHERE loaned <> '2026-09-01'`. And another says "books not by author 3" with `WHERE author_id <> 3`. What does each get wrong?
+
+<details>
+<summary>Show the answer</summary>
+
+The first lists members who had *some* other loan, which includes Ayesha (who did borrow on that day but also on other days), and misses members with no loans at all (Sam). It needs `NOT EXISTS` (**SQL 7**). The second misses Beowulf, whose `author_id` is NULL: add `OR author_id IS NULL`.
+
+</details>
+
+### 3. Rewrite without OR
+
+Rewrite `WHERE genre = 'Poetry' OR genre = 'Romance' OR genre = 'Fantasy'` and `WHERE year >= 1960 AND year <= 1979` using `IN` and `BETWEEN`. Are the results the same?
+
+<details>
+<summary>Show the answer</summary>
+
+`WHERE genre IN ('Poetry', 'Romance', 'Fantasy')` and `WHERE year BETWEEN 1960 AND 1979`. Yes, identical, including how NULLs are treated (a NULL genre or year is UNKNOWN in both forms).
+
+</details>
+
+## Build: find overdue books, unknown authors and members by pattern
+
+Add to `library.sql`: overdue loans as of a date you choose; books with no known author; members whose names match a pattern; loans returned within a week; books published in the twentieth century. For each, write a comment saying what happens to rows with NULLs.
