@@ -1,0 +1,5 @@
+---
+// A JavaScript lab: code runs in a Web Worker; print(...) shows values.
+const { code = 'print("hello")', title = 'JavaScript lab' } = Astro.props;
+---
+<div class="jslab" data-code={code} data-title={title}></div>

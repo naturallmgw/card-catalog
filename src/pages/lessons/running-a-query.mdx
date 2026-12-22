@@ -1,0 +1,189 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Running a query"
+track: k
+module: k7
+meta: "about 60 minutes · take after SQL 6 · relational algebra, scans and filters, sorting, nested loop, hash and merge joins, the iterator model, vectorised execution · a mini query engine in JavaScript · 3 challenges · 5-question quiz · 3 exercises"
+lede: "A plan is a tree of operators, and the executor runs it. Learn how SQL becomes relational algebra, what each operator does, how the three join algorithms work and when each wins, how rows flow up the tree one at a time in the iterator model or in batches in vectorised engines. Then build a mini query engine that runs SELECT with WHERE and JOIN."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import Js from '../../components/Js.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const ENGINE = `const members = [ { id: 1, name: "Ayesha", city: "Dhaka" }, { id: 2, name: "Tanvir", city: "Chattogram" },
+  { id: 3, name: "Nusrat", city: "Dhaka" }, { id: 4, name: "Rafi", city: "Sylhet" }, { id: 6, name: "Sam", city: "Khulna" } ];
+const loans = [ { id: 4, member_id: 2, book_id: 10, returned: null }, { id: 6, member_id: 3, book_id: 3, returned: "2026-10-30" },
+  { id: 7, member_id: 4, book_id: 12, returned: null }, { id: 11, member_id: 3, book_id: 8, returned: null },
+  { id: 15, member_id: 1, book_id: 13, returned: null } ];
+// Each operator is a generator: the parent pulls rows with for...of (the iterator model).
+function* scan(table) { for (const row of table) yield row; }
+function* filter(child, pred) { for (const row of child) if (pred(row)) yield row; }
+function* project(child, cols) { for (const row of child) { const o = {}; for (const c of cols) o[c] = row[c]; yield o; } }`;
+
+## The picture
+
+<Fig name="k7-exec" wide caption="A plan for 'members with loans still out, by name'. Each operator pulls rows from its children: the hash join builds a table from members, probes it with each filtered loan, and passes joined rows up to the sort." />
+
+Three ideas carry this lesson:
+
+1. **A plan is a tree of operators** (scan, filter, join, sort, aggregate), each a small program.
+2. **Rows flow upwards on demand:** each operator asks its children for the next row (or the next batch).
+3. **Joins have three main algorithms**, and the right one depends on sizes, indexes and sort order.
+
+## From SQL to relational algebra
+
+`SELECT m.name FROM members m JOIN loans l ON l.member_id = m.id WHERE l.returned IS NULL ORDER BY m.name` becomes:
+
+- **σ** (selection, a filter): `returned IS NULL` on loans
+- **⋈** (join) on `member_id = id`
+- **π** (projection): keep `name`
+- **sort** by name
+
+The optimiser rearranges this algebra: it pushes filters down so fewer rows reach the join, picks the join order and algorithm, and chooses access paths (scan or index) (**Internals 8**).
+
+## Scans and filters
+
+- **Sequential scan:** read every page of the table.
+- **Index scan:** walk the index for matching keys, fetch each row.
+- **Index-only scan:** answer from the index alone (a covering index).
+- **Bitmap scan:** collect matching row addresses from one or more indexes, sort them by page, then read each page once.
+
+A **filter** passes on rows for which the predicate is true. A **projection** drops columns and computes expressions.
+
+## The three joins
+
+| Algorithm | How | Wins when |
+|---|---|---|
+| **Nested loop** | for each outer row, look up matching inner rows (with an index on the inner side, each lookup is cheap) | outer side is small; inner side has an index on the join key |
+| **Hash join** | build a hash table on the smaller input's join key, then probe it with each row of the larger | equality joins of large, unsorted inputs |
+| **Merge join** | sort both inputs on the key (or read them sorted from indexes), then walk them together | inputs already sorted; ranges of equal keys |
+
+A nested loop without an index compares every pair: n × m comparisons. A hash join touches each row about once: n + m. That's why a missing index on a foreign key can turn a fast query into a slow one.
+
+## Sorting and aggregation
+
+Sorts that fit in memory (`work_mem` in PostgreSQL, `sort_buffer_size` in MySQL) use quicksort; larger ones spill to disk as sorted runs that are merged (**external merge sort**). `GROUP BY` uses either a **hash aggregate** (a hash table of groups) or a **sort aggregate** (sort, then count runs of equal keys). `ORDER BY … LIMIT 10` uses a **top-N heap** that keeps only the best 10.
+
+## The iterator model and vectorised execution
+
+In the classic **iterator (Volcano) model**, every operator offers `open`, `next` and `close`; the root calls `next()` and each operator calls `next()` on its children, one row at a time. It's simple and streams results without holding them all.
+
+The per-row function calls cost CPU, so analytics engines (DuckDB, ClickHouse, Snowflake) process **vectors** of about 1,000 values per call, in tight loops that suit modern CPUs, and some (HyPer, Umbra) **compile** each plan to machine code. PostgreSQL's JIT compiles expressions for big queries.
+
+<Callout kind="note" title="Pipelines and blocking operators">
+Filters and projections stream rows straight through. Sorts, hash builds and aggregates are <strong>blocking</strong>: they must see all their input before producing output. That's why <code>LIMIT 1</code> returns instantly from a plain scan but not from one that has to sort first.
+</Callout>
+
+## Try it
+
+SQLite's bytecode for a join shows the nested loop: two loops, one inside the other.
+
+<Sql title="A nested loop in bytecode" sql={`EXPLAIN QUERY PLAN
+SELECT m.name FROM loans l JOIN members m ON m.id = l.member_id WHERE l.returned IS NULL;`} />
+
+Now a mini engine in JavaScript. Each operator is a generator, so `for…of` pulls rows through the tree one at a time.
+
+<Js title="A mini query engine" code={`const members = [ { id: 1, name: "Ayesha", city: "Dhaka" }, { id: 2, name: "Tanvir", city: "Chattogram" },
+  { id: 3, name: "Nusrat", city: "Dhaka" }, { id: 4, name: "Rafi", city: "Sylhet" }, { id: 6, name: "Sam", city: "Khulna" } ];
+const loans = [ { id: 4, member_id: 2, book_id: 10, returned: null }, { id: 6, member_id: 3, book_id: 3, returned: "2026-10-30" },
+  { id: 7, member_id: 4, book_id: 12, returned: null }, { id: 11, member_id: 3, book_id: 8, returned: null },
+  { id: 15, member_id: 1, book_id: 13, returned: null } ];
+
+function* scan(table) { for (const row of table) yield row; }
+function* filter(child, pred) { for (const row of child) if (pred(row)) yield row; }
+function* project(child, cols) { for (const row of child) { const o = {}; for (const c of cols) o[c] = row[c]; yield o; } }
+let compared = 0;
+function* nestedLoop(outer, innerTable, pred) {
+  for (const a of outer) for (const b of innerTable) { compared++; if (pred(a, b)) yield { ...a, ...b }; }
+}
+
+// SELECT name, book_id FROM loans JOIN members ON member_id = members.id WHERE returned IS NULL
+const plan = project(
+  nestedLoop(filter(scan(loans), r => r.returned === null), members, (l, m) => l.member_id === m.id),
+  ["name", "book_id"]);
+for (const row of plan) print(row);
+print("pairs compared:", compared);`} />
+
+## Challenges
+
+The challenges start with the lab's tables and operators already defined (`members`, `loans`, `scan`, `filter`, `project`).
+
+<JsCh ask="Write a hash join: hashJoin(build, probe, buildKey, probeKey) builds a Map from buildKey to the list of build rows, then for each probe row yields { ...buildRow, ...probeRow } for every match. Make it a generator (function*). The check joins members (build) to loans still out (probe) and collects name and book_id." setup={ENGINE} sol={`function* hashJoin(build, probe, buildKey, probeKey) {
+  const table = new Map();
+  for (const r of build) { const k = r[buildKey]; if (!table.has(k)) table.set(k, []); table.get(k).push(r); }
+  for (const p of probe) for (const b of table.get(p[probeKey]) || []) yield { ...b, ...p };
+}`} check={`return [...project(hashJoin(scan(members), filter(scan(loans), r => r.returned === null), "id", "member_id"), ["name", "book_id"])];`} start={`function* hashJoin(build, probe, buildKey, probeKey) {
+  for (const p of probe) yield p;
+}`} />
+
+<JsCh ask="Write a limit operator, limit(child, n), as a generator that yields the first n rows and then stops pulling from its child. The check counts how many rows the scan below it produced: with a correct limit, the scan stops early." setup={ENGINE} sol={`function* limit(child, n) {
+  if (n <= 0) return;
+  let i = 0;
+  for (const row of child) { yield row; if (++i >= n) return; }
+}`} check={`let pulled = 0;
+function* counted(t) { for (const r of t) { pulled++; yield r; } }
+const rows = [...limit(counted(loans), 2)];
+return [rows.map(r => r.id), pulled];`} start={`function* limit(child, n) {
+  const all = [...child];
+  for (const row of all.slice(0, n)) yield row;
+}`} />
+
+<JsCh ask="Hash aggregate: write countBy(child, key) that returns a plain object mapping each value of key to how many rows have it, using a Map while scanning once. The check counts members by city." setup={ENGINE} sol={`function countBy(child, key) {
+  const m = new Map();
+  for (const r of child) m.set(r[key], (m.get(r[key]) || 0) + 1);
+  return Object.fromEntries(m);
+}`} check={`return countBy(scan(members), "city");`} start={`function countBy(child, key) {
+  return {};
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Which join algorithm compares every pair of rows when there's no index?", ["Hash join", "Merge join", "Nested loop join", "Index join"], 2, "n × m comparisons; with an index on the inner side it becomes n lookups."],
+  ["When does a hash join shine?", ["Inequality joins", "Equality joins of large unsorted inputs", "Tiny tables only", "Joins on text with LIKE"], 1, "Build on the smaller side, probe with the larger: about n + m work."],
+  ["What is a blocking operator?", ["One that takes locks", "One that must consume all its input before producing output, like sort or hash build", "A failed operator", "A filter"], 1, "Blocking operators delay the first row."],
+  ["In the iterator model, who drives execution?", ["The leaves push rows up", "The root calls next() on its children, pulling rows up", "A scheduler thread per operator", "The disk"], 1, "Pull-based execution streams results without buffering everything."],
+  ["Why do analytics engines process vectors of values instead of single rows?", ["To use less memory", "To cut per-row overhead and let the CPU run tight loops over batches", "SQL requires it", "To sort faster only"], 1, "Vectorised execution is a big reason DuckDB and ClickHouse are fast."],
+]} />
+
+## Exercises
+
+### 1. Count the work
+
+Members has 50,000 rows and loans 2,000,000. Estimate the comparisons for a nested loop join without an index, the lookups with an index on `loans.member_id`, and the work of a hash join.
+
+<details>
+<summary>Show the answer</summary>
+
+Nested loop without index: 50,000 × 2,000,000 = 100 billion comparisons. With members outer and an index on loans: 50,000 index lookups (each a few page reads). Hash join: build on members (50,000), probe with 2,000,000 loans: about 2.05 million operations.
+
+</details>
+
+### 2. Why is the first row slow?
+
+`SELECT * FROM loans ORDER BY loaned LIMIT 1` takes 3 seconds; without ORDER BY it's instant. Why, and how do you fix it?
+
+<details>
+<summary>Show the answer</summary>
+
+The sort is blocking: it reads every loan before it can return the first. An index on `loaned` gives the rows already in order, so the plan becomes an index scan that stops after one row.
+
+</details>
+
+### 3. Merge join by hand
+
+Inputs sorted by key: A = [1, 3, 3, 7], B = [3, 3, 5, 7]. How many output rows does a merge join on equality produce?
+
+<details>
+<summary>Show the answer</summary>
+
+Key 3 appears twice in each, giving 2 × 2 = 4 rows; key 7 gives 1. Total 5. The merge walks both lists once, pairing up runs of equal keys.
+
+</details>
+
+## Build: a mini query engine that runs SELECT with WHERE and JOIN
+
+Extend the lab into a small engine: a tokenizer and parser for `SELECT cols FROM t [JOIN u ON a = b] [WHERE col op value] [ORDER BY col] [LIMIT n]`, a planner that turns the parse into an operator tree (choosing a hash join for equality joins), and generator-based operators. Load the library's tables from JSON and check your answers against SQLite.

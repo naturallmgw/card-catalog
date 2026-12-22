@@ -1,0 +1,176 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "The buffer pool"
+track: k
+module: k3
+meta: "about 50 minutes · take after Internals 2 · why databases cache pages themselves, hits and misses, LRU and clock eviction, dirty pages, sizing · buffer pool simulator in JavaScript · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Reading a page from memory takes about 100 nanoseconds; from an SSD about 100 microseconds; from a spinning disk about 10 milliseconds. The buffer pool is the database's own page cache, and its hit rate often decides whether a server is fast or slow. Learn how pages come in and go out, how LRU and clock choose what to evict, what dirty pages are, and why memory size changes speed so much."
+---
+import Fig from '../../components/Fig.astro';
+import Js from '../../components/Js.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="k3-buffer" wide caption="The executor asks for page 42. It's in the buffer pool, so it's a hit and no disk is touched. A miss reads the page from disk into a free frame, first evicting another page, and writing it back if it's dirty." />
+
+Three ideas carry this lesson:
+
+1. **Every page access goes through the buffer pool.** A hit costs nanoseconds; a miss costs a disk read, thousands of times slower.
+2. **When it's full, something must go.** The eviction policy (LRU, clock and variants) guesses which page is least needed.
+3. **Changed pages stay in memory as dirty pages** and are written back later; the write-ahead log keeps them safe meanwhile.
+
+## Why not just use the operating system's cache?
+
+The OS caches files too, but the database knows more: which pages belong to an index, which a big scan will touch once and never again, which are dirty and must not be written before their log records (**Internals 9**). So most databases manage their own pool: InnoDB's buffer pool, SQL Server's buffer cache, Oracle's buffer cache. PostgreSQL is the exception that uses both: `shared_buffers` (often 25% of RAM) plus the OS cache for the rest.
+
+## Frames, the page table and pins
+
+The pool is an array of **frames**, each the size of a page. A **page table** (a hash map) maps page ids to frames. When the executor uses a page, it **pins** it so it can't be evicted mid-use, and unpins it when done. A pinned page can't be chosen as a victim.
+
+## Eviction policies
+
+- **LRU (least recently used):** evict the page untouched for longest. Good in general, but one big scan of a huge table pushes out everything useful (**sequential flooding**).
+- **Clock:** a cheaper approximation. Frames sit in a circle with a reference bit; a "hand" sweeps around, clearing set bits and evicting the first frame whose bit is already clear. PostgreSQL uses a clock with usage counts.
+- **LRU with a young and old list:** InnoDB inserts new pages in the middle (the old sublist) and promotes them to the young end only if they're used again after a short time, so a one-off scan doesn't flush the hot pages.
+- **Ring buffers:** PostgreSQL gives big sequential scans and VACUUM a small private ring of frames for the same reason.
+
+## Dirty pages and checkpoints
+
+Changing a row changes the page in memory and marks it **dirty**. It's written back when it's evicted, when a background writer flushes it, or at a **checkpoint**. The write-ahead log rule: a dirty page may only be written after the log records for its changes are on disk.
+
+## Sizing and the hit ratio
+
+The hit ratio is hits ÷ (hits + misses). An OLTP database usually wants 99% or better. Each step down hurts more than it looks: at 99% one access in 100 goes to disk; at 90% one in 10, a tenfold increase in disk reads. If the **working set** (the pages your workload touches often) fits in the pool, almost everything is a hit. That's why "add RAM" so often fixes a slow database.
+
+```sql
+-- PostgreSQL: hit ratio for a database
+SELECT blks_hit::float / nullif(blks_hit + blks_read, 0) FROM pg_stat_database WHERE datname = 'library';
+-- MySQL: compare these two counters
+SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_read%';
+```
+
+<Callout kind="tip" title="Typical settings">
+On a machine dedicated to the database: InnoDB <code>innodb_buffer_pool_size</code> about 70 to 80% of RAM; PostgreSQL <code>shared_buffers</code> about 25% of RAM with <code>effective_cache_size</code> about 75% (a hint to the planner about the OS cache).
+</Callout>
+
+## Try it
+
+A buffer pool simulator. It replays a stream of page requests (a hot set of 10 pages used most of the time, plus a big table scan in the middle) through an LRU pool of 16 frames and reports the hit rate. Change `FRAMES`, or comment out the scan, and run again.
+
+<Js title="Buffer pool simulator" code={`const FRAMES = 16;
+const pool = new Map();            // page -> true; Map keeps insertion order, so the first key is least recent
+let hits = 0, misses = 0;
+
+function get(page) {
+  if (pool.has(page)) { hits++; pool.delete(page); pool.set(page, true); return; }   // hit: move to most recent
+  misses++;
+  if (pool.size >= FRAMES) pool.delete(pool.keys().next().value);                   // evict least recent
+  pool.set(page, true);
+}
+
+let seed = 42;
+const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+for (let i = 0; i < 2000; i++) get(Math.floor(rand() * 10));      // hot pages 0..9
+for (let p = 1000; p < 1100; p++) get(p);                            // one big scan of 100 pages
+for (let i = 0; i < 2000; i++) get(Math.floor(rand() * 10));      // hot pages again
+
+print("hits", hits, "misses", misses, "hit rate", (100 * hits / (hits + misses)).toFixed(1) + "%");`} />
+
+The scan flushed the hot pages out, so the first requests after it were misses: sequential flooding in miniature.
+
+## Challenges
+
+<JsCh ask="Write hitRate(requests, frames) that simulates an LRU pool of the given size over an array of page numbers and returns hits ÷ total, rounded to 3 decimal places with Number(x.toFixed(3)). The check runs a repeating pattern of 5 pages with 4 and with 5 frames." sol={`function hitRate(requests, frames) {
+  const pool = new Map(); let hits = 0;
+  for (const p of requests) {
+    if (pool.has(p)) { hits++; pool.delete(p); }
+    else if (pool.size >= frames) pool.delete(pool.keys().next().value);
+    pool.set(p, true);
+  }
+  return Number((hits / requests.length).toFixed(3));
+}`} check={`const reqs = [];
+for (let i = 0; i < 100; i++) reqs.push(i % 5);
+return [hitRate(reqs, 4), hitRate(reqs, 5)];`} start={`function hitRate(requests, frames) {
+  const seen = new Set(); let hits = 0;
+  for (const p of requests) { if (seen.has(p)) hits++; seen.add(p); }
+  return Number((hits / requests.length).toFixed(3));
+}`} />
+
+<JsCh ask="Implement clock eviction: clockHits(requests, frames) keeps frames in an array with a reference bit each. On a hit set the bit. On a miss, if there's a free frame use it; otherwise sweep the hand: a set bit is cleared and the hand moves on, a clear bit means evict that frame, put the new page there with its bit set, and move the hand on. Return the number of hits. The check runs a short request list with 3 frames." sol={`function clockHits(requests, frames) {
+  const pages = [], ref = []; let hand = 0, hits = 0;
+  for (const p of requests) {
+    const i = pages.indexOf(p);
+    if (i >= 0) { hits++; ref[i] = 1; continue; }
+    if (pages.length < frames) { pages.push(p); ref.push(1); continue; }
+    while (ref[hand]) { ref[hand] = 0; hand = (hand + 1) % frames; }
+    pages[hand] = p; ref[hand] = 1; hand = (hand + 1) % frames;
+  }
+  return hits;
+}`} check={`return clockHits([1, 2, 3, 1, 4, 1, 2, 5, 1, 2, 3, 4, 5], 3);`} start={`function clockHits(requests, frames) {
+  return 0;
+}`} />
+
+<JsCh ask="Track dirty pages: write flushOnEvict(ops, frames) for an LRU pool where each op is ['r', page] (read) or ['w', page] (write, which marks the page dirty). When a dirty page is evicted it must be written to disk; count those writes and return the count. The check runs a small workload with 2 frames." sol={`function flushOnEvict(ops, frames) {
+  const pool = new Map(); let writes = 0;
+  for (const [kind, p] of ops) {
+    let dirty = false;
+    if (pool.has(p)) { dirty = pool.get(p); pool.delete(p); }
+    else if (pool.size >= frames) { const [victim, d] = pool.entries().next().value; if (d) writes++; pool.delete(victim); }
+    pool.set(p, dirty || kind === 'w');
+  }
+  return writes;
+}`} check={`return flushOnEvict([['w', 1], ['r', 2], ['w', 1], ['r', 3], ['w', 2], ['w', 2], ['r', 1], ['w', 3], ['r', 4], ['r', 1]], 2);`} start={`function flushOnEvict(ops, frames) {
+  return ops.filter(o => o[0] === 'w').length;
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Roughly how much slower is an SSD read than a memory read?", ["About 2 times", "About 1,000 times", "About the same", "About 10 times"], 1, "Around 100 ns against 100 µs, which is why the hit ratio matters so much."],
+  ["What is sequential flooding?", ["Too many inserts", "A large scan pushing frequently used pages out of an LRU cache", "A full disk", "Replication lag"], 1, "InnoDB's midpoint insertion and PostgreSQL's ring buffers guard against it."],
+  ["What is a dirty page?", ["A corrupted page", "A page changed in memory but not yet written to the data files", "An unused page", "A page with deleted rows"], 1, "Its changes are already safe in the write-ahead log."],
+  ["Why is a page pinned while it's in use?", ["To encrypt it", "So it can't be evicted while the executor is reading or changing it", "To mark it dirty", "To lock the row"], 1, "Pins are short-lived; locks protect data between transactions."],
+  ["The hit ratio drops from 99% to 90%. How does disk reading change?", ["It rises about 10%", "It rises about tenfold: from 1 in 100 accesses to 1 in 10", "It halves", "It stays the same"], 1, "Small changes in hit ratio are big changes in I/O."],
+]} />
+
+## Exercises
+
+### 1. Size the pool
+
+A database is 200 GB; the pages touched in a typical hour total 12 GB. The server has 32 GB of RAM and runs only MySQL. What buffer pool size would you set?
+
+<details>
+<summary>Show the answer</summary>
+
+About 24 GB (75% of RAM). The 12 GB working set fits with room to spare, leaving memory for connections, sorts and the OS. Check the hit ratio and `Innodb_buffer_pool_reads` after a day.
+
+</details>
+
+### 2. LRU by hand
+
+A 3-frame LRU pool, requests 1, 2, 3, 1, 4, 2, 1. Which requests are hits?
+
+<details>
+<summary>Show the answer</summary>
+
+1 miss, 2 miss, 3 miss, 1 hit (order 2, 3, 1), 4 miss and evicts 2 (order 3, 1, 4), 2 miss and evicts 3 (order 1, 4, 2), 1 hit. Two hits out of seven.
+
+</details>
+
+### 3. Why does the nightly report slow the day down?
+
+Every morning after a nightly report runs, the app is slow for 20 minutes. Explain and suggest fixes.
+
+<details>
+<summary>Show the answer</summary>
+
+The report scans large tables and evicts the app's hot pages; until they're read back, queries miss the cache. Fixes: run the report on a replica; make sure big scans use the database's scan-resistant paths; schedule it closer to a quiet time; or warm the cache (PostgreSQL's `pg_prewarm`, InnoDB's buffer pool dump and load).
+
+</details>
+
+## Build: a buffer pool simulator with hit-rate statistics
+
+Extend the lab into a small program: a buffer pool class with `get(page)`, `markDirty(page)` and `flush()`, pluggable eviction (LRU, clock, and a two-list LRU like InnoDB's), and counters for hits, misses and dirty writes. Generate three workloads (a hot set, a hot set plus periodic scans, uniform random) and chart hit rate against pool size for each policy.

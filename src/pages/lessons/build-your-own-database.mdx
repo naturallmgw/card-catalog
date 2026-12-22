@@ -1,0 +1,213 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Build your own database"
+track: k
+module: k15
+meta: "about 2 to 4 hours, done in stages · capstone, take after Internals 9 · a key-value store with a write-ahead log, a B+ tree over pages, crash recovery and a tiny query language · a working mini engine in JavaScript · 3 challenges · 5-question quiz · 3 exercises"
+lede: "The best way to understand a database is to build a small one. This capstone walks you through a key-value store in five stages: an append-only log, fixed-size pages, a B+ tree index, crash recovery from a write-ahead log, and a tiny query language on top. Each stage runs and is tested before the next, and the lab on this page is a working version you can read, break and extend."
+---
+import Fig from '../../components/Fig.astro';
+import Js from '../../components/Js.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="k15-own" wide caption="The engine you'll build. A query is parsed and executed against a B+ tree index whose nodes live in fixed-size pages. A pager reads and caches pages from the database file, and every change is written to a write-ahead log first so a crash can be recovered." />
+
+Three ideas carry this capstone:
+
+1. **Build in stages and test each one.** A storage engine is many small parts; each must be correct before the next depends on it.
+2. **Durability comes from the log, not the data file.** Write the change to the log and flush it before you say "done"; the data file can catch up later.
+3. **The index is the database.** Almost every operation is "find the right leaf in the B+ tree, then do something there".
+
+## Choose your language
+
+Any language with files and bytes works. C or Rust teach the most about memory and layout; Go, C# or Java are a good middle ground; Python or JavaScript let you focus on the ideas. Keep pages a fixed size (4 KB is traditional), and write your own serialisation so you know exactly what's on disk.
+
+## Stage 1: an append-only log
+
+Start with the simplest durable store: every `put` and `delete` is appended to a file as a record (length, key, value, checksum). To read, keep an in-memory hash map from key to file offset, rebuilt by scanning the file on startup. This is Bitcask, and it's a real design used in production.
+
+Test: write 10,000 keys, restart, read them all back. Corrupt the last record's bytes and check that startup stops cleanly at the bad checksum.
+
+## Stage 2: pages and a pager
+
+Split the data file into fixed-size pages, numbered from 0. Page 0 is the header (magic number, page size, root page number, free list head). Write a **pager** that reads a page by number, keeps recently used pages in a small cache (**Internals 3**), marks pages dirty when changed and writes them back on flush.
+
+Test: allocate, write and read back 1,000 pages; evict from the cache and read again.
+
+## Stage 3: a B+ tree
+
+Store keys in a B+ tree whose nodes are pages (**Internals 4**): internal nodes hold separator keys and child page numbers, leaves hold keys and values and a pointer to the next leaf. Implement search, insert with leaf and internal splits (the root split grows the tree by one level), and range scan by walking leaves. Deletion with merging is optional at first; many engines just leave pages under-full.
+
+Test: insert keys in sorted, reverse and random order; after each run check that every leaf is sorted, all leaves are at the same depth and a full scan returns every key in order. Property tests (random operations against a plain map as the reference) find most bugs.
+
+## Stage 4: write-ahead logging and recovery
+
+Before changing any page, append a log record describing the change and give each record a log sequence number (LSN). On commit, append a commit record and **fsync the log** (**Internals 9**). Pages may be written later, in any order. On startup, replay the log from the last checkpoint: redo the changes of committed transactions and ignore the rest. Add checkpoints that flush dirty pages and let you trim the log.
+
+Test: kill the process at random points (or simulate it by throwing in the middle of a write), restart, and check that every committed key is present and no uncommitted key is.
+
+## Stage 5: a tiny query language
+
+Add a parser for a few commands: `PUT key value`, `GET key`, `DEL key`, `SCAN from to`, `BEGIN`, `COMMIT`. Build a small read-eval-print loop. Stretch goals: a `COUNT` over a range, secondary indexes, or a SQL subset that turns `SELECT * FROM t WHERE id BETWEEN 1 AND 9` into a scan.
+
+<Callout kind="tip" title="Read real engines next">
+When yours works, read the code of a small real one. SQLite's documentation on its file format and B-tree module, the source of BoltDB (Go, a B+ tree in one file), and the paper on Bitcask are all readable in an evening, and you'll recognise every part.
+</Callout>
+
+## Try it
+
+The lab is a working miniature of the engine: a log with commit records, a sorted index (a single sorted array standing in for the B+ tree's leaves), a parser for the query language, and recovery that replays only committed transactions. It runs a session, "crashes" with a transaction open, and recovers.
+
+<Js title="A mini database engine" code={`class MiniDB {
+  constructor(log = []) { this.log = log; this.keys = []; this.vals = new Map(); this.tx = null; this.recover(); }
+  find(k) {                       // binary search: first index with keys[i] >= k
+    let lo = 0, hi = this.keys.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; this.keys[mid] < k ? lo = mid + 1 : hi = mid; }
+    return lo;
+  }
+  apply(op, k, v) {
+    const i = this.find(k), has = this.keys[i] === k;
+    if (op === "put") { if (!has) this.keys.splice(i, 0, k); this.vals.set(k, v); }
+    if (op === "del" && has) { this.keys.splice(i, 1); this.vals.delete(k); }
+  }
+  recover() {                     // redo committed transactions only
+    const committed = new Set(this.log.filter(r => r.op === "commit").map(r => r.tx));
+    for (const r of this.log) if (committed.has(r.tx) && (r.op === "put" || r.op === "del")) this.apply(r.op, r.k, r.v);
+  }
+  exec(line) {
+    const [cmd, a, b] = line.trim().split(" ").filter(Boolean);
+    switch (cmd.toUpperCase()) {
+      case "BEGIN": this.tx = { id: this.log.length + 1, ops: [] }; return "OK";
+      case "PUT": case "DEL": {
+        const auto = !this.tx; if (auto) this.exec("BEGIN");
+        const op = cmd.toLowerCase();
+        this.log.push({ tx: this.tx.id, op, k: a, v: b });     // log first
+        this.tx.ops.push([op, a, b]);
+        if (auto) this.exec("COMMIT");
+        return "OK";
+      }
+      case "COMMIT":
+        this.log.push({ tx: this.tx.id, op: "commit" });       // durable from here
+        for (const [op, k, v] of this.tx.ops) this.apply(op, k, v);
+        this.tx = null; return "OK";
+      case "GET": return this.vals.has(a) ? this.vals.get(a) : "(nil)";
+      case "SCAN": {
+        const out = [];
+        for (let i = this.find(a); i < this.keys.length && this.keys[i] <= b; i++) out.push(this.keys[i] + "=" + this.vals.get(this.keys[i]));
+        return out.join(" ") || "(empty)";
+      }
+    }
+    return "ERR unknown command " + cmd;
+  }
+}
+
+const db = new MiniDB();
+for (const q of ["PUT book:03 Beloved", "PUT book:07 Dune", "PUT book:01 Emma", "SCAN book:00 book:05",
+                 "BEGIN", "PUT book:12 Ulysses", "DEL book:07", "GET book:12"])
+  print(q.padEnd(22), "->", db.exec(q));
+
+print("-- crash with the transaction still open, then restart from the log --");
+const db2 = new MiniDB(db.log);
+for (const q of ["GET book:12", "GET book:07", "SCAN book:00 book:99"]) print(q.padEnd(22), "->", db2.exec(q));`} />
+
+The uncommitted `PUT book:12` and `DEL book:07` vanish after the restart, because recovery only redoes transactions with a commit record. Notice too that `GET book:12` returned nil even before the crash: in this design changes become visible at commit.
+
+## Challenges
+
+<JsCh ask="Stage 1's log needs to detect a torn write. Write checksum(s), a simple hash: start h at 0, and for each character do h = (h * 31 + charCode) % 1000000007. Then write valid(record), which is true when record.sum equals checksum(record.key + '=' + record.value). The check tests one good record, one with a changed value and one with a changed sum." sol={`function checksum(s) {
+  let h = 0;
+  for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 1000000007;
+  return h;
+}
+function valid(record) { return record.sum === checksum(record.key + "=" + record.value); }`} check={`const r = { key: "book:03", value: "Beloved" };
+r.sum = checksum("book:03=Beloved");
+return [checksum("ab"), valid(r), valid({ ...r, value: "Belove" }), valid({ ...r, sum: r.sum + 1 })];`} start={`function checksum(s) { return s.length; }
+function valid(record) { return true; }`} />
+
+<JsCh ask="Write recover(log) for stage 4: return the final key-value map as a plain object. Log records look like {tx, op, k, v} with op 'put', 'del' or 'commit'. Redo puts and deletes in log order, but only for transactions that have a commit record somewhere in the log." sol={`function recover(log) {
+  const done = new Set(log.filter(r => r.op === "commit").map(r => r.tx));
+  const kv = {};
+  for (const r of log) {
+    if (!done.has(r.tx)) continue;
+    if (r.op === "put") kv[r.k] = r.v;
+    if (r.op === "del") delete kv[r.k];
+  }
+  return kv;
+}`} check={`return recover([
+  { tx: 1, op: "put", k: "a", v: "1" }, { tx: 1, op: "put", k: "b", v: "2" }, { tx: 1, op: "commit" },
+  { tx: 2, op: "put", k: "a", v: "9" },
+  { tx: 3, op: "del", k: "b" }, { tx: 3, op: "put", k: "c", v: "3" }, { tx: 3, op: "commit" },
+  { tx: 4, op: "put", k: "d", v: "4" }
+]);`} start={`function recover(log) {
+  const kv = {};
+  for (const r of log) if (r.op === "put") kv[r.k] = r.v;
+  return kv;
+}`} />
+
+<JsCh ask="Stage 3's leaves are sorted arrays. Write insertSorted(keys, k), which inserts k into the sorted array in place (no duplicates) and returns the array, and split(keys, max), which, when keys.length is more than max, returns [left, right, separator] where left is the first half (rounded up), right the rest, and separator the first key of right; otherwise it returns null." sol={`function insertSorted(keys, k) {
+  let i = 0;
+  while (i < keys.length && keys[i] < k) i++;
+  if (keys[i] !== k) keys.splice(i, 0, k);
+  return keys;
+}
+function split(keys, max) {
+  if (keys.length <= max) return null;
+  const mid = Math.ceil(keys.length / 2);
+  return [keys.slice(0, mid), keys.slice(mid), keys[mid]];
+}`} check={`const leaf = [10, 20, 40];
+insertSorted(leaf, 30); insertSorted(leaf, 20); insertSorted(leaf, 5);
+return [leaf.slice(), split(leaf, 4), split([1, 2], 4)];`} start={`function insertSorted(keys, k) { keys.push(k); return keys; }
+function split(keys, max) { return null; }`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["In a write-ahead log design, when is a transaction durable?", ["When its pages are written to the data file", "When its commit record is flushed to the log", "When the next checkpoint runs", "When the client disconnects"], 1, "Pages can be written later; replaying the log restores them after a crash."],
+  ["What does recovery do with log records from a transaction that has no commit record?", ["Redoes them", "Ignores them (or undoes them if they reached the data file)", "Asks the user", "Commits them"], 1, "Only committed work survives; that's atomicity."],
+  ["Why do B+ tree leaves link to the next leaf?", ["To save space", "So a range scan can walk leaves in order without going back up the tree", "For crash recovery", "To balance the tree"], 1, "Find the first key, then follow the chain."],
+  ["What's a good way to test a B+ tree?", ["Insert one key", "Run random operations against a plain map and compare results, and check invariants after each step", "Only test sorted inserts", "Read the code carefully"], 1, "Property tests with invariant checks catch split and ordering bugs fast."],
+  ["What does a checksum on each log record protect against?", ["Slow disks", "Treating a half-written (torn) record from a crash as valid data", "Duplicate keys", "SQL injection"], 1, "Recovery stops at the first record that fails its checksum."],
+]} />
+
+## Exercises
+
+### 1. Visible too early
+
+Change the lab so `PUT` inside a transaction applies to the index immediately instead of at commit. What goes wrong after the crash in the demo, and what would a real engine need to fix it?
+
+<details>
+<summary>Show the answer</summary>
+
+Before the crash, `GET book:12` would return Ulysses and other readers could see uncommitted data (a dirty read). After the restart it's gone, which is correct only because the lab rebuilds the index from the log. A real engine that writes changes to pages before commit needs undo information in the log (old values) so recovery can roll back uncommitted changes, and isolation (locks or MVCC) so others don't read them.
+
+</details>
+
+### 2. The log grows forever
+
+The lab keeps every log record. Describe a checkpoint that lets you delete old log records safely.
+
+<details>
+<summary>Show the answer</summary>
+
+Write all committed changes to the data file (flush dirty pages), make sure no transaction is still open across the cut point (or record which ones are), write a checkpoint record with its LSN, then delete log records before it. Recovery starts from the latest checkpoint instead of the beginning.
+
+</details>
+
+### 3. Page size
+
+Your pages are 4,096 bytes and each leaf entry is a 16-byte key plus a 100-byte value plus 4 bytes of overhead. Ignoring the page header, about how many entries fit in a leaf, and how many leaves does a million keys need?
+
+<details>
+<summary>Show the answer</summary>
+
+Each entry is 120 bytes, so 4,096 / 120 is about 34 entries per leaf. A million keys need about 29,400 leaves when full; splits leave leaves about half to three quarters full in practice, so expect 40,000 to 60,000. This is why large values are often stored outside the tree, with the leaf holding a pointer.
+
+</details>
+
+## Build: your own working database engine
+
+Work through the five stages above in the language you chose, with tests at each stage. When it works, benchmark it: insert a million random keys, then compare scan speed and file size against SQLite (**Beyond 1**) on the same data. Write a short note on what you'd change next, such as concurrency, compression or a smarter cache.

@@ -1,0 +1,143 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "The query optimiser"
+track: k
+module: k8
+meta: "about 55 minutes · take after Internals 7 · cost models, statistics, cardinality estimates, join order and methods, why plans go bad · SQLite's planner and its statistics in the playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "For one SQL query there can be thousands of possible plans, and the fastest can be a million times quicker than the slowest. The optimiser picks one by estimating how many rows each step produces and what each step costs. Learn how it estimates, where the numbers come from, how it chooses join order and join methods, and why a plan that was fine yesterday can be terrible today."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="k8-optimiser" wide caption="The optimiser considers different join orders and methods, estimates the cost of each from table statistics, and runs the cheapest. Its estimates are only as good as its statistics." />
+
+Three ideas carry this lesson:
+
+1. **Cost-based optimisation:** enumerate plans, estimate each one's cost, pick the cheapest.
+2. **Cardinality estimates drive everything.** How many rows will this filter or join produce? Wrong estimates lead to wrong plans.
+3. **Statistics are samples, and they age.** ANALYZE refreshes them; correlated columns and skewed data fool them.
+
+## What the optimiser decides
+
+- **Access path** for each table: sequential scan, index scan, index-only scan or bitmap scan, and which index.
+- **Join order:** for three tables there are 12 orders (with left and right sides); for ten tables, millions. Optimisers use dynamic programming for small joins and heuristics or genetic search (PostgreSQL's GEQO, above 12 tables) for big ones.
+- **Join method** for each join: nested loop, hash or merge (**Internals 7**).
+- **Aggregation and sorting:** hash or sort, and whether an index already gives the order.
+
+## The cost model
+
+Each operator's cost is estimated in abstract units mixing I/O and CPU. PostgreSQL's settings show the idea: `seq_page_cost = 1`, `random_page_cost = 4` (lower it to about 1.1 on SSDs), `cpu_tuple_cost = 0.01`. A sequential scan of 10,000 pages costs about 10,000 plus CPU for the rows; an index scan returning 100 rows costs a few random page reads per row. The crossover is why an index is used for a few rows and ignored for many.
+
+## Cardinality estimation
+
+The heart of the optimiser. From statistics it estimates the **selectivity** of each condition (the fraction of rows that pass):
+
+- `col = value`: if the value is in the **most common values** list, its stored frequency; otherwise about 1 ÷ number of distinct values.
+- `col > value`: the fraction of the **histogram** above the value.
+- `a AND b`: selectivity(a) × selectivity(b), assuming the columns are **independent**.
+- joins: roughly rows(A) × rows(B) ÷ max(distinct keys in A, distinct keys in B).
+
+The independence assumption fails all the time: `city = 'Dhaka' AND country = 'Bangladesh'` is estimated far too low. PostgreSQL's extended statistics (`CREATE STATISTICS … (dependencies, ndistinct, mcv)`) and MySQL 8's histograms help.
+
+## Statistics
+
+```sql
+ANALYZE loans;                                      -- PostgreSQL (autovacuum also runs it)
+SELECT attname, n_distinct, most_common_vals FROM pg_stats WHERE tablename = 'loans';
+ANALYZE TABLE loans;                                -- MySQL
+ANALYZE TABLE loans UPDATE HISTOGRAM ON loaned;     -- MySQL 8 histogram
+```
+
+They're built from a sample (PostgreSQL samples 300 × `default_statistics_target` rows), so they're approximate by design.
+
+## Why plans go bad
+
+- **Stale statistics** after a big load or delete.
+- **Correlated columns** breaking the independence assumption.
+- **Skew:** one customer with 40% of all orders; averages mislead.
+- **Parameter sniffing / generic plans:** a prepared statement planned for a rare value is reused for a common one.
+- **Functions and expressions** the optimiser can't see into, estimated with a fixed guess.
+- **Too many joins** for an exhaustive search.
+
+Fixes, roughly in order: run ANALYZE; add extended statistics or histograms; rewrite the query so estimates are possible; add the right index; and only as a last resort, hints (MySQL `/*+ INDEX(...) */`, `pg_hint_plan` in PostgreSQL) or settings such as `enable_nestloop = off` for one session to test a theory.
+
+<Callout kind="tip" title="Compare estimated with actual">
+<code>EXPLAIN ANALYZE</code> prints both. When a node's estimated rows and actual rows differ by 10× or more, you've found where the optimiser was misled, and usually why the plan above it is wrong.
+</Callout>
+
+## Try it
+
+The playground adds the 200,000-row `readings` table. Run it: with two indexes available, the planner picks one for each query, then ANALYZE stores statistics in `sqlite_stat1`. The `stat` column means "rows in the table, then average rows per distinct value".
+
+<Sql title="Two indexes, two choices" extra="big" sql={`CREATE INDEX i_sensor ON readings (sensor);
+CREATE INDEX i_taken ON readings (taken);
+EXPLAIN QUERY PLAN SELECT * FROM readings WHERE sensor = 42 AND taken >= '2026-12-01';
+EXPLAIN QUERY PLAN SELECT * FROM readings WHERE sensor > 10 AND taken = '2026-12-01';
+ANALYZE;
+SELECT tbl, idx, stat FROM sqlite_stat1 WHERE tbl = 'readings';`} />
+
+Equality on `sensor` picks about 40 rows; equality on `taken` about 548; a range on either matches far more. So the planner seeks with the equality condition each time.
+
+## Challenges
+
+<SqlCh extra="big" ask="Estimate like an optimiser: for WHERE sensor = 42, the estimate is total rows ÷ distinct sensors. Return the estimate (as an integer) and the actual count in one row: estimate, actual." sol={`SELECT COUNT(*) / COUNT(DISTINCT sensor) AS estimate,
+       (SELECT COUNT(*) FROM readings WHERE sensor = 42) AS actual
+FROM readings;`} start={`SELECT COUNT(*) AS actual FROM readings WHERE sensor = 42;`} />
+
+<SqlCh extra="big" ask="Selectivity of a range: what fraction of readings have value above 90? Return it rounded to 3 decimal places as selectivity, and the estimated rows for that condition (fraction × total) as rows." sol={`SELECT ROUND(AVG(value > 90), 3) AS selectivity, CAST(ROUND(AVG(value > 90) * COUNT(*)) AS INTEGER) AS rows FROM readings;`} start={`SELECT COUNT(*) AS rows FROM readings;`} />
+
+<SqlCh ask="SQLite treats CROSS JOIN as an instruction to keep the written join order. Write EXPLAIN QUERY PLAN for SELECT m.name, l.loaned FROM members m CROSS JOIN loans l ON l.member_id = m.id, so members (alias m) is the outer loop. Compare with a plain JOIN afterwards." sol={`EXPLAIN QUERY PLAN SELECT m.name, l.loaned FROM members m CROSS JOIN loans l ON l.member_id = m.id;`} start={`EXPLAIN QUERY PLAN SELECT m.name, l.loaned FROM members m JOIN loans l ON l.member_id = m.id;`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What does the optimiser try to minimise?", ["The number of SQL keywords", "The estimated cost of the plan, from I/O and CPU", "Memory only", "The number of joins"], 1, "It's an estimate: good statistics make it close to reality."],
+  ["How does an optimiser usually estimate a AND b on two columns?", ["It reads both columns", "It multiplies their selectivities, assuming independence", "It takes the larger", "It asks the user"], 1, "Correlated columns break this, which extended statistics fix."],
+  ["Why might an index be ignored for WHERE status = 'active'?", ["Indexes don't work on text", "95% of rows are active, so a sequential scan is cheaper", "The index is corrupt", "Status is a keyword"], 1, "Reading most of the table through an index means many random reads."],
+  ["After loading 50 million rows, plans are suddenly bad. What do you try first?", ["Restart the server", "Run ANALYZE to refresh statistics", "Drop all indexes", "Add hints everywhere"], 1, "The optimiser was still planning for the old, small table."],
+  ["What does a large gap between estimated and actual rows in EXPLAIN ANALYZE tell you?", ["The query is fine", "Where the optimiser's estimate went wrong, which likely explains a bad plan", "That the disk is slow", "Nothing"], 1, "Look for the lowest node with the big gap."],
+]} />
+
+## Exercises
+
+### 1. Estimate it
+
+A `members` table has 1,000,000 rows, 200 distinct cities and 50 distinct countries. Estimate the rows for `city = 'Sylhet'` and for `city = 'Sylhet' AND country = 'Bangladesh'`, the way a simple optimiser would. What's wrong with the second?
+
+<details>
+<summary>Show the answer</summary>
+
+city: 1,000,000 ÷ 200 = 5,000. With country: 5,000 × (1 ÷ 50) = 100. But every Sylhet member is in Bangladesh, so the real answer is about 5,000: the independence assumption underestimated 50 times. `CREATE STATISTICS s (dependencies) ON city, country FROM members;` then ANALYZE fixes it in PostgreSQL.
+
+</details>
+
+### 2. Pick the join order
+
+Tables: `orders` (10 million), `customers` (100,000), `countries` (200). Query: orders from customers in Bangladesh. Which join order and methods would a good optimiser choose?
+
+<details>
+<summary>Show the answer</summary>
+
+Start from the most selective filter: `countries` where name = 'Bangladesh' (1 row), join `customers` by country (via an index on `customers.country_id`, say 2,000 rows), then join `orders` by `customer_id` with an index (nested loop) or a hash join if many orders match. Starting from 10 million orders would be the expensive choice.
+
+</details>
+
+### 3. Generic plan trouble
+
+A prepared statement `SELECT * FROM orders WHERE customer_id = $1` is fast for most customers but takes 20 seconds for one huge customer. Why, and what can you do?
+
+<details>
+<summary>Show the answer</summary>
+
+The cached generic plan uses an index lookup, perfect for typical customers but terrible for one with millions of orders, where a different plan (or paging) is needed. In PostgreSQL, `plan_cache_mode = force_custom_plan` for that query plans each call with its actual value; better still, page through the big customer's orders with keyset pagination.
+
+</details>
+
+## Build: predict a plan, then check it with EXPLAIN
+
+On a PostgreSQL copy of the library with a million loans, write five queries. For each, write down the plan you expect (access paths, join order, join methods) before running `EXPLAIN (ANALYZE, BUFFERS)`. Then make one plan go wrong on purpose (load skewed data without ANALYZE, or query two correlated columns) and fix it with ANALYZE or extended statistics.

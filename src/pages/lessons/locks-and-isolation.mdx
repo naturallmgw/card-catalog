@@ -1,0 +1,179 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Locks and isolation"
+track: k
+module: k10
+meta: "about 60 minutes · take after SQL 12 · shared and exclusive locks, two-phase locking, deadlocks, isolation levels and their anomalies: dirty reads, lost updates, phantoms, write skew · interleavings and deadlock detection in JavaScript · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Two transactions running at once can step on each other in surprising ways: one overwrites the other's change, one sees half of another's work, two each make a decision that's fine alone and wrong together. Learn the anomalies by name, the isolation levels that prevent each, how locking and two-phase locking work, and how databases find and break deadlocks. Then reproduce each anomaly in two terminals."
+---
+import Fig from '../../components/Fig.astro';
+import Js from '../../components/Js.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="k10-anomalies" wide caption="Two classic anomalies. In a lost update both transactions read 2 and write 3, so one change disappears. In write skew both doctors check that two are on call, both go off, and nobody is left. Each isolation level rules out some anomalies." />
+
+Three ideas carry this lesson:
+
+1. **Isolation is about which interleavings are allowed.** Serializable means the result is as if transactions ran one at a time.
+2. **Weaker levels allow named anomalies** in exchange for less waiting; know which your database defaults to.
+3. **Locks (or row versions) enforce it**, and locks bring waiting and deadlocks, which the database detects and breaks.
+
+## The anomalies
+
+- **Dirty read:** T2 reads a change T1 hasn't committed; T1 rolls back; T2 used a value that never existed.
+- **Non-repeatable read:** T1 reads a row twice and gets different values because T2 committed an update in between.
+- **Phantom:** T1 runs the same query twice and new rows appear, inserted and committed by T2.
+- **Lost update:** both read a value, both write a new value based on it; the first write is lost.
+- **Write skew:** both read an overlapping set, each updates a different row based on what they read; together they break a rule neither broke alone.
+
+## Isolation levels
+
+| Level | Dirty read | Non-repeatable read | Phantom | Lost update / write skew |
+|---|---|---|---|---|
+| Read uncommitted | possible | possible | possible | possible |
+| Read committed (PostgreSQL default) | no | possible | possible | possible |
+| Repeatable read (MySQL InnoDB default) | no | no | no in practice (see below) | lost update: PostgreSQL no, InnoDB possible; write skew possible |
+| Serializable | no | no | no | no |
+
+PostgreSQL's repeatable read is snapshot isolation, which has no phantoms; InnoDB uses next-key locks for locking reads. The SQL standard's definitions are older than snapshot isolation, so databases differ in the details. Test yours.
+
+```sql
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;   -- before the first statement, or BEGIN ISOLATION LEVEL … in PostgreSQL
+```
+
+## Locks
+
+- **Shared (S) lock:** for reading; many transactions can hold S on the same row.
+- **Exclusive (X) lock:** for writing; nobody else can hold any lock on it.
+- Granularity: row, page, table. **Intention locks** on the table (IS, IX) let the database check quickly whether a whole-table lock would conflict with row locks.
+
+`SELECT … FOR UPDATE` takes exclusive row locks while reading, the standard fix for lost updates: the second transaction waits until the first commits, then reads the new value.
+
+## Two-phase locking (2PL)
+
+A transaction **acquires** locks as it goes (growing phase) and **releases none** until it commits or aborts (shrinking phase, all at once in strict 2PL). That guarantees serializable schedules. It's what SQL Server and MySQL's SERIALIZABLE do. PostgreSQL's SERIALIZABLE uses a different method, **serializable snapshot isolation**, which tracks read-write dependencies and aborts one transaction when a dangerous pattern appears.
+
+## Deadlocks
+
+T1 locks row A and wants B; T2 locks B and wants A. Neither can go on. Databases keep a **wait-for graph** (an edge from each waiting transaction to the one it waits for) and look for **cycles**; when they find one, they abort a victim with an error (`deadlock detected`, MySQL error 1213). Your app should retry. To make deadlocks rare, lock rows in a consistent order (for example by id) and keep transactions short.
+
+<Callout kind="warn" title="Retries are part of the design">
+Under serializable isolation, or with deadlocks, some transactions will be aborted. That's correct behaviour. Wrap the transaction in a retry loop for serialization failures (SQLSTATE 40001) and deadlocks (40P01 in PostgreSQL).
+</Callout>
+
+## Try it
+
+The lab replays a schedule of steps from two transactions against shared data, with no locking, and shows the lost update. Change the schedule so T1 finishes before T2 starts and run it again.
+
+<Js title="A lost update" code={`const db = { copies: 2 };
+const local = { T1: {}, T2: {} };
+const schedule = [
+  ["T1", "read"], ["T2", "read"],          // both read copies = 2
+  ["T1", "add", 1], ["T2", "add", 1],      // each returns a book: +1
+  ["T1", "write"], ["T2", "write"]
+];
+for (const [tx, op, n] of schedule) {
+  if (op === "read") local[tx].copies = db.copies;
+  if (op === "add") local[tx].copies += n;
+  if (op === "write") db.copies = local[tx].copies;
+  print(tx, op, "→ db.copies =", db.copies);
+}
+print("expected 4, got", db.copies);`} />
+
+## Challenges
+
+<JsCh ask="Write runSchedule(start, schedule) for the lab's operations (read, add, write) and return the final value. Then the check runs the lost-update schedule and a serial one where T1 does all its steps before T2." sol={`function runSchedule(start, schedule) {
+  let value = start; const local = {};
+  for (const [tx, op, n] of schedule) {
+    if (op === "read") local[tx] = value;
+    if (op === "add") local[tx] += n;
+    if (op === "write") value = local[tx];
+  }
+  return value;
+}`} check={`const lost = [["T1","read"],["T2","read"],["T1","add",1],["T2","add",1],["T1","write"],["T2","write"]];
+const serial = [["T1","read"],["T1","add",1],["T1","write"],["T2","read"],["T2","add",1],["T2","write"]];
+return [runSchedule(2, lost), runSchedule(2, serial)];`} start={`function runSchedule(start, schedule) {
+  return start + 2;
+}`} />
+
+<JsCh ask="Deadlock detection: write hasDeadlock(waits) where waits is an object mapping each waiting transaction to the one it waits for (like { T1: 'T2' }). Return true if following the edges from any transaction leads back to itself. The check tests three wait-for graphs." sol={`function hasDeadlock(waits) {
+  for (const start of Object.keys(waits)) {
+    let cur = waits[start]; const seen = new Set();
+    while (cur !== undefined && !seen.has(cur)) {
+      if (cur === start) return true;
+      seen.add(cur); cur = waits[cur];
+    }
+  }
+  return false;
+}`} check={`return [hasDeadlock({ T1: "T2", T2: "T1" }), hasDeadlock({ T1: "T2", T2: "T3" }), hasDeadlock({ T1: "T2", T2: "T3", T3: "T1", T4: "T1" })];`} start={`function hasDeadlock(waits) {
+  return Object.keys(waits).length > 1;
+}`} />
+
+<JsCh ask="Lock compatibility: write canGrant(held, wanted) where held is an array of lock modes other transactions hold on a row ('S' or 'X') and wanted is 'S' or 'X'. S is compatible only with S; X with nothing. The check asks four cases." sol={`function canGrant(held, wanted) {
+  if (wanted === "X") return held.length === 0;
+  return held.every(m => m === "S");
+}`} check={`return [canGrant([], "X"), canGrant(["S", "S"], "S"), canGrant(["S"], "X"), canGrant(["X"], "S")];`} start={`function canGrant(held, wanted) {
+  return true;
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Which anomaly is it when T2 sees data T1 later rolls back?", ["Phantom", "Dirty read", "Write skew", "Lost update"], 1, "Every common database prevents it at read committed and above."],
+  ["What's the default isolation level in PostgreSQL? And in MySQL InnoDB?", ["Serializable in both", "Read committed in PostgreSQL; repeatable read in InnoDB", "Read uncommitted in both", "Repeatable read in PostgreSQL; read committed in InnoDB"], 1, "Code that works on one may behave differently on the other."],
+  ["How does SELECT … FOR UPDATE prevent a lost update?", ["It makes the read faster", "It locks the rows it reads, so a second transaction waits until the first commits", "It caches the value", "It runs in serializable mode"], 1, "The second transaction then reads the new value."],
+  ["What does two-phase locking require?", ["Two locks per row", "A transaction acquires locks and releases none until it's finished acquiring them", "Locking twice for safety", "Two transactions at a time"], 1, "Strict 2PL holds all locks until commit."],
+  ["How do databases detect deadlocks?", ["Timeouts only", "By finding cycles in the wait-for graph", "By restarting", "They can't"], 1, "Then they abort one transaction, which the app should retry."],
+]} />
+
+## Exercises
+
+### 1. Name the anomaly
+
+T1 counts loans for member 3 (3 rows), T2 inserts a loan for member 3 and commits, T1 counts again (4 rows). Which anomaly, and which level prevents it?
+
+<details>
+<summary>Show the answer</summary>
+
+A phantom: a new row appeared in a repeated query. Serializable prevents it everywhere; PostgreSQL's repeatable read (snapshot) also does; InnoDB's repeatable read does for plain reads (snapshot) and for locking reads with next-key locks.
+
+</details>
+
+### 2. Fix the transfer
+
+Two concurrent transfers both read account A's balance of 100 and each withdraws 80. Write the SQL that prevents overdrawing without serializable isolation.
+
+<details>
+<summary>Show the answer</summary>
+
+Either lock and check:
+
+```sql
+BEGIN;
+SELECT balance FROM accounts WHERE id = 'A' FOR UPDATE;   -- the second transfer waits here
+UPDATE accounts SET balance = balance - 80 WHERE id = 'A';
+COMMIT;
+```
+
+or make the check and change one atomic statement: `UPDATE accounts SET balance = balance - 80 WHERE id = 'A' AND balance >= 80;` and treat 0 rows updated as "insufficient funds". A CHECK (balance >= 0) constraint is a good safety net.
+
+</details>
+
+### 3. Avoid the deadlock
+
+Two kinds of transaction: one updates account A then B; the other updates B then A. They deadlock under load. What's the simplest fix?
+
+<details>
+<summary>Show the answer</summary>
+
+Always lock in the same order, for example by account id: both lock the lower id first. Then one simply waits for the other instead of deadlocking.
+
+</details>
+
+## Build: reproduce each anomaly with two terminals
+
+Open two `psql` sessions (or two `mysql` sessions) on a test table. Reproduce a non-repeatable read and a lost update at READ COMMITTED; show that REPEATABLE READ prevents the non-repeatable read; produce write skew at REPEATABLE READ with the doctors-on-call example; show SERIALIZABLE aborting one transaction; and create a deadlock and read the error. Write each as a numbered script, step by step, with which terminal runs which line.

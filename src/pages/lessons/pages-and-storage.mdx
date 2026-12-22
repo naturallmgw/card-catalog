@@ -1,0 +1,184 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Pages and storage on disk"
+track: k
+module: k2
+meta: "about 55 minutes · take after SQL 9 · fixed-size pages, heap files, slotted pages, row layout in bytes, row versus column stores, TOAST and overflow pages · JavaScript lab · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Under every table is a file of fixed-size pages, and under every row is a few dozen bytes inside one of them. Learn how a slotted page holds rows of different sizes, how a row is laid out in bytes, why big values go to overflow pages, and why analytics databases store columns instead of rows. Then build a slotted page in JavaScript and read its bytes."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import Js from '../../components/Js.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="k2-page" wide caption="A slotted page: a header, an array of slots that grows from the front, and rows that grow from the back. Each slot points to its row, so a row's address is (page number, slot number) and the row can move inside the page." />
+
+Three ideas carry this lesson:
+
+1. **Storage is pages, not rows.** The disk, the operating system and the database all move whole pages (4 to 16 KB).
+2. **A row's address is (page, slot).** Indexes store these addresses (PostgreSQL's `ctid`), or the primary key (InnoDB).
+3. **Layout decides speed.** Row stores are good at fetching whole rows; column stores at scanning a few columns of many rows.
+
+## Files and pages
+
+Each table (and each index) is one or more files, split into numbered pages. Page *n* starts at byte *n × page size*, so finding a page is simple arithmetic. PostgreSQL uses 8 KB pages and splits large tables into 1 GB segment files; InnoDB uses 16 KB pages in `.ibd` files; SQLite uses 4 KB pages in the single database file.
+
+A **heap file** stores rows in no particular order; a **free space map** remembers which pages have room for new rows. InnoDB instead keeps rows inside the leaves of the primary key's B+ tree (a clustered index, **Internals 4**).
+
+## Slotted pages
+
+Rows have different lengths (a long title, a NULL summary), so pages use **slots**:
+
+- The **header** records the page number, where free space starts and ends, a checksum and the log position of the last change.
+- The **slot array** grows forward from the header; each slot holds a row's offset and length.
+- **Rows** are written from the end of the page backwards.
+- Free space is the gap in the middle. Deleting a row marks its slot empty; compacting moves rows and updates their slots, and the (page, slot) address stays the same.
+
+## A row in bytes
+
+A row has a small **header** (in PostgreSQL 23 bytes: transaction ids for MVCC, flags, a null bitmap), then its column values:
+
+- fixed-size types first or aligned: `integer` 4 bytes, `bigint` 8, `boolean` 1, `date` 4
+- variable-length values with a length prefix: text, `numeric`, `jsonb`
+- NULLs take no space beyond one bit in the null bitmap
+
+Column order affects size because of **alignment** padding: an 8-byte `bigint` must start on an 8-byte boundary, so `(boolean, bigint, boolean, bigint)` wastes 14 bytes per row that `(bigint, bigint, boolean, boolean)` doesn't.
+
+## Values bigger than a page
+
+A row must fit in one page, so large values go elsewhere. PostgreSQL **TOAST** compresses values over about 2 KB and, if still too big, slices them into a separate TOAST table, leaving a pointer in the row. InnoDB keeps a prefix in the row and stores the rest in **overflow pages**. SQLite chains overflow pages too. Reading a big text column costs extra page reads; `SELECT *` pays it even if you don't need the column.
+
+## Row stores and column stores
+
+| | Row store (PostgreSQL, MySQL) | Column store (DuckDB, ClickHouse, Parquet) |
+|---|---|---|
+| on disk | all of a row's columns together | each column's values together |
+| good at | fetch or change one row | scan and aggregate a few columns of many rows |
+| compression | modest | very high: similar values sit together |
+| writes | cheap, one place | expensive: touch every column file |
+
+`SELECT AVG(year) FROM books` on a billion rows reads every page of a row store, but only the `year` column of a column store (**Design 10**).
+
+<Callout kind="note" title="Look at real pages">
+PostgreSQL's <code>pageinspect</code> extension shows a page's header and items: <code>SELECT * FROM heap_page_items(get_raw_page('books', 0));</code> SQLite's file format is documented byte by byte, and <code>sqlite3_analyzer</code> reports how full each table's pages are.
+</Callout>
+
+## Try it
+
+First, SQLite's own numbers for this database:
+
+<Sql title="Pages in this database" sql={`PRAGMA page_size;
+PRAGMA page_count;
+SELECT name, rootpage FROM sqlite_schema WHERE type = 'table';`} />
+
+`rootpage` is the page number where each table's B-tree starts. Now build a slotted page yourself. The lab writes three rows into a 128-byte page (tiny, so the bytes fit on screen), then prints the slot array and the free space.
+
+<Js title="A slotted page" code={`const PAGE = 128, HEADER = 4;            // header: 2 bytes slot count, 2 bytes free-space end
+const page = new Uint8Array(PAGE);
+const view = new DataView(page.buffer);
+view.setUint16(0, 0); view.setUint16(2, PAGE);
+
+function insert(text) {
+  const bytes = new TextEncoder().encode(text);
+  const n = view.getUint16(0), end = view.getUint16(2);
+  const slotEnd = HEADER + (n + 1) * 4;                 // each slot: 2 bytes offset, 2 bytes length
+  const start = end - bytes.length;
+  if (start < slotEnd) return -1;                       // page full
+  page.set(bytes, start);
+  view.setUint16(HEADER + n * 4, start); view.setUint16(HEADER + n * 4 + 2, bytes.length);
+  view.setUint16(0, n + 1); view.setUint16(2, start);
+  return n;                                             // the slot number
+}
+function read(slot) {
+  const off = view.getUint16(HEADER + slot * 4), len = view.getUint16(HEADER + slot * 4 + 2);
+  return new TextDecoder().decode(page.subarray(off, off + len));
+}
+
+print("slot", insert("7|A Wizard of Earthsea|2"));
+print("slot", insert("1|Beloved|2"));
+print("slot", insert("5|Gitanjali|2"));
+print("slot 1 holds:", read(1));
+const n = view.getUint16(0), end = view.getUint16(2);
+print("slots used:", n, "· free bytes:", end - (HEADER + n * 4));
+print("bytes 100..127:", Array.from(page.subarray(100)).map(b => b.toString(16).padStart(2, "0")).join(" "));`} />
+
+## Challenges
+
+<JsCh ask="Write rowsPerPage(pageSize, header, rowSize, slotSize) returning how many whole rows fit: the space after the header divided by (row size + slot size), rounded down. The check tries an 8 KB page with a 24-byte header, 100-byte rows and 4-byte slots, and a 16 KB page with 120, 200 and 2." sol={`function rowsPerPage(pageSize, header, rowSize, slotSize) {
+  return Math.floor((pageSize - header) / (rowSize + slotSize));
+}`} check={`return [rowsPerPage(8192, 24, 100, 4), rowsPerPage(16384, 120, 200, 2)];`} start={`function rowsPerPage(pageSize, header, rowSize, slotSize) {
+  return pageSize / rowSize;
+}`} />
+
+<JsCh ask="Encode a row as bytes: a 4-byte big-endian id, a 2-byte big-endian copies count, then a 1-byte title length followed by the title's UTF-8 bytes. Write encode(id, copies, title) returning a Uint8Array. The check encodes (7, 2, 'Dune') as a plain array." sol={`function encode(id, copies, title) {
+  const t = new TextEncoder().encode(title);
+  const out = new Uint8Array(4 + 2 + 1 + t.length);
+  const v = new DataView(out.buffer);
+  v.setUint32(0, id); v.setUint16(4, copies); v.setUint8(6, t.length);
+  out.set(t, 7);
+  return out;
+}`} check={`return Array.from(encode(7, 2, "Dune"));`} start={`function encode(id, copies, title) {
+  return new TextEncoder().encode(id + "," + copies + "," + title);
+}`} />
+
+<JsCh ask="Turn row storage into column storage: write toColumns(rows) that takes an array of { id, year, genre } objects and returns { id: [...], year: [...], genre: [...] }. The check converts three books and averages the year column." sol={`function toColumns(rows) {
+  const cols = { id: [], year: [], genre: [] };
+  for (const r of rows) { cols.id.push(r.id); cols.year.push(r.year); cols.genre.push(r.genre); }
+  return cols;
+}`} check={`const c = toColumns([{ id: 1, year: 1987, genre: "Fiction" }, { id: 5, year: 1910, genre: "Poetry" }, { id: 7, year: 1968, genre: "Fantasy" }]);
+return [c.genre, c.year.reduce((a, b) => a + b, 0) / c.year.length];`} start={`function toColumns(rows) {
+  return rows;
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Why do databases read whole pages rather than single rows?", ["It's a SQL rule", "Disks and the operating system transfer whole blocks, so one row costs a whole page anyway", "Rows are encrypted", "To use more memory"], 1, "Designing around pages is how databases keep I/O low."],
+  ["What does a slot in a slotted page hold?", ["The row's data", "The offset and length of a row in the page", "A lock", "A checksum"], 1, "Rows can move inside the page while their (page, slot) address stays fixed."],
+  ["A NULL value in PostgreSQL takes how much space in the row?", ["8 bytes", "The column's full size", "One bit in the null bitmap", "A whole page"], 2, "NULLs are recorded in the row header's bitmap."],
+  ["What happens to a 50 KB text value in PostgreSQL?", ["It's rejected", "It's compressed and, if still large, stored in a TOAST table with a pointer in the row", "It spans the next pages of the table", "It's truncated"], 1, "InnoDB and SQLite use overflow pages for the same reason."],
+  ["Why is a column store faster for AVG(year) over a billion rows?", ["It has better indexes", "It reads only the year column, compressed, instead of every column of every row", "It caches every query", "It uses fewer pages per row"], 1, "Row stores must read whole rows to get one column."],
+]} />
+
+## Exercises
+
+### 1. How many pages?
+
+A table has 2 million rows of about 120 bytes each, in 8 KB pages with about 10% overhead. Roughly how many pages, and how many MB?
+
+<details>
+<summary>Show the answer</summary>
+
+About 7,370 usable bytes per page, so about 61 rows per page: 2,000,000 / 61 ≈ 33,000 pages, × 8 KB ≈ 260 MB. A full scan reads all of them; an index lookup reads 3 or 4.
+
+</details>
+
+### 2. Reorder the columns
+
+`(active boolean, id bigint, verified boolean, created timestamptz, age smallint)`. Reorder for less padding in PostgreSQL.
+
+<details>
+<summary>Show the answer</summary>
+
+Largest alignment first: `(id bigint, created timestamptz, age smallint, active boolean, verified boolean)`. The 8-byte columns sit on 8-byte boundaries with no gaps, then 2, 1 and 1 bytes pack together.
+
+</details>
+
+### 3. Why is SELECT * slow here?
+
+A `books` table has a `cover_image bytea` column of about 200 KB per row. The list page runs `SELECT * FROM books LIMIT 50`. What happens, and what's the fix?
+
+<details>
+<summary>Show the answer</summary>
+
+Every row's image is fetched from TOAST and sent to the app: about 10 MB per page view. Select only the columns the list needs; better still, store images in object storage (S3 and similar) and keep a URL in the table.
+
+</details>
+
+## Build: read raw page bytes from a SQLite file
+
+Create a small SQLite database with Python's `sqlite3`, insert a few books, close it, then open the file in binary mode. Read the 100-byte file header (the page size is a big-endian 2-byte number at offset 16), jump to the table's root page from `sqlite_schema`, and decode its page header and cell pointer array using the SQLite file format documentation. Print each row's bytes in hex next to its decoded values.

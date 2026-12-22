@@ -1,0 +1,164 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "MVCC"
+track: k
+module: k11
+meta: "about 55 minutes · take after Internals 10 · row versions, snapshots, visibility rules, PostgreSQL's VACUUM, InnoDB's undo log, WiredTiger · version chains in JavaScript · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Multi-version concurrency control lets readers and writers work at the same time without blocking each other. Instead of overwriting a row, a writer creates a new version; each reader sees the versions that were committed when its snapshot was taken. Learn how snapshots and visibility work, how PostgreSQL and InnoDB store old versions, why PostgreSQL needs VACUUM, and watch versions appear and disappear."
+---
+import Fig from '../../components/Fig.astro';
+import Js from '../../components/Js.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const VERSIONS = `// versions of one row; xmin = transaction that created it, xmax = transaction that replaced or deleted it
+const versions = [
+  { copies: 2, xmin: 100, xmax: 140 },
+  { copies: 1, xmin: 140, xmax: 155 },
+  { copies: 2, xmin: 155, xmax: null }
+];
+// a snapshot: transactions with id < xmax that are not in 'active' were committed when it was taken
+const committedIn = (snap, tx) => tx < snap.xmax && !snap.active.includes(tx);`;
+
+## The picture
+
+<Fig name="k11-mvcc" wide caption="Three versions of book 7's row, each stamped with the transaction that created it (xmin) and the one that replaced it (xmax). Transaction 150's snapshot sees the version created by 140, even while 155 commits a newer one." />
+
+Three ideas carry this lesson:
+
+1. **Writers add versions; they don't overwrite.** Each version records which transaction created it and which ended it.
+2. **A snapshot decides what a transaction sees:** versions created by transactions committed before the snapshot, and not yet replaced by them.
+3. **Old versions must be cleaned up** once no snapshot can see them: VACUUM in PostgreSQL, purge in InnoDB.
+
+## Snapshots
+
+When a transaction (or, at read committed, each statement) starts, it takes a **snapshot**: roughly "the highest transaction id so far, and the list of transactions still running". A version is **visible** to the snapshot when:
+
+- the transaction that created it (`xmin`) had committed when the snapshot was taken, **and**
+- it hasn't been replaced or deleted by a transaction (`xmax`) that had also committed by then.
+
+Readers never take locks for this, and never wait for writers. Writers still lock rows against other **writers** (two transactions can't both update the same row; the second waits or, at repeatable read, fails with a serialization error).
+
+## PostgreSQL: versions in the table
+
+PostgreSQL stores every version (a **tuple**) in the table itself, with `xmin` and `xmax` in its header. An `UPDATE` writes a new tuple and sets `xmax` on the old one. You can see them: `SELECT xmin, xmax, ctid, * FROM books;`
+
+Consequences:
+
+- **Bloat:** a table updated often accumulates **dead tuples** that no snapshot can see.
+- **VACUUM** marks dead tuples' space reusable (autovacuum runs it automatically); `VACUUM FULL` rewrites the table to shrink it, with an exclusive lock.
+- A long-running transaction keeps an old snapshot alive, so VACUUM can't remove anything newer than it: one forgotten open transaction can bloat the whole database.
+- **HOT updates** (heap-only tuples) avoid touching indexes when no indexed column changes and the new version fits on the same page.
+- Transaction ids are 32-bit, so VACUUM also **freezes** old rows to prevent wraparound.
+
+## InnoDB: undo logs
+
+InnoDB updates the row **in place** in the clustered index and writes the old values to the **undo log**, with a pointer from the row to its previous version. A reader with an older snapshot follows the chain back through the undo log. The **purge** thread deletes undo records no snapshot needs. Long transactions make the undo log (the "history list") grow.
+
+## Others
+
+Oracle also reconstructs old versions from undo; MongoDB's WiredTiger keeps recent versions in memory and checkpoints snapshots; SQLite in WAL mode gives readers a snapshot of the database as of the last commit when they started.
+
+<Callout kind="warn" title="Watch for idle transactions">
+A connection that ran <code>BEGIN</code> and then went quiet ("idle in transaction" in <code>pg_stat_activity</code>) holds back cleanup for the whole server. Set <code>idle_in_transaction_session_timeout</code>, and in InnoDB watch <code>History list length</code> in <code>SHOW ENGINE INNODB STATUS</code>.
+</Callout>
+
+## Try it
+
+The lab holds the three versions from the picture and a visibility function. Run it to see which version each of three snapshots reads.
+
+<Js title="Which version do I see?" code={`const versions = [
+  { copies: 2, xmin: 100, xmax: 140 },
+  { copies: 1, xmin: 140, xmax: 155 },
+  { copies: 2, xmin: 155, xmax: null }
+];
+// snapshot: { xmax: first id not yet started, active: ids running when it was taken }
+const committedIn = (snap, tx) => tx < snap.xmax && !snap.active.includes(tx);
+function visible(v, snap) {
+  return committedIn(snap, v.xmin) && !(v.xmax !== null && committedIn(snap, v.xmax));
+}
+const snaps = {
+  "snapshot at 120": { xmax: 121, active: [] },
+  "snapshot at 150 (155 not started)": { xmax: 151, active: [] },
+  "snapshot at 160 (155 still running)": { xmax: 161, active: [155] },
+  "snapshot at 170": { xmax: 171, active: [] }
+};
+for (const [name, s] of Object.entries(snaps)) {
+  const v = versions.find(x => visible(x, s));
+  print(name, "→ copies =", v ? v.copies : "(no row)");
+}`} />
+
+## Challenges
+
+<JsCh setup={VERSIONS} ask="Write visible(v, snap) using committedIn(snap, tx) from the setup: a version is visible when its xmin committed in the snapshot and its xmax is null or didn't commit in the snapshot. The check lists the xmin of the versions visible to a snapshot at 145 with 140 still active, and to one at 200." sol={`function visible(v, snap) {
+  return committedIn(snap, v.xmin) && (v.xmax === null || !committedIn(snap, v.xmax));
+}`} check={`const s1 = { xmax: 145, active: [140] }, s2 = { xmax: 200, active: [] };
+return [versions.filter(v => visible(v, s1)).map(v => v.xmin), versions.filter(v => visible(v, s2)).map(v => v.xmin)];`} start={`function visible(v, snap) {
+  return v.xmax === null;
+}`} />
+
+<JsCh setup={VERSIONS} ask="Make an UPDATE: write update(versions, tx, newCopies) that sets xmax = tx on the current version (the one with xmax null) and appends a new version { copies: newCopies, xmin: tx, xmax: null }. Return the array. The check runs update(versions, 170, 4) and lists each version's [copies, xmin, xmax]." sol={`function update(versions, tx, newCopies) {
+  const cur = versions.find(v => v.xmax === null);
+  cur.xmax = tx;
+  versions.push({ copies: newCopies, xmin: tx, xmax: null });
+  return versions;
+}`} check={`return update(versions, 170, 4).map(v => [v.copies, v.xmin, v.xmax]);`} start={`function update(versions, tx, newCopies) {
+  versions.find(v => v.xmax === null).copies = newCopies;
+  return versions;
+}`} />
+
+<JsCh setup={VERSIONS} ask="VACUUM: write vacuum(versions, oldestXmin) that removes versions no snapshot can see any more: those whose xmax is not null and below oldestXmin (the oldest transaction any open snapshot might still need). Return the remaining versions' copies. The check vacuums with oldestXmin 150 and then 160." sol={`function vacuum(versions, oldestXmin) {
+  return versions.filter(v => !(v.xmax !== null && v.xmax < oldestXmin));
+}`} check={`return [vacuum(versions, 150).map(v => v.copies), vacuum(versions, 160).map(v => v.copies)];`} start={`function vacuum(versions, oldestXmin) {
+  return versions.slice(-1);
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Under MVCC, does a long-running report block updates to the rows it reads?", ["Yes, always", "No: the report reads old versions while writers create new ones", "Only in PostgreSQL", "Only with indexes"], 1, "That's the main benefit: readers and writers don't block each other."],
+  ["What does an UPDATE do in PostgreSQL?", ["Overwrites the row in place", "Writes a new tuple and marks the old one's xmax", "Writes to the undo log only", "Deletes the row"], 1, "That's why update-heavy tables need VACUUM."],
+  ["Why can a forgotten open transaction bloat a PostgreSQL database?", ["It locks every table", "Its old snapshot might need old versions, so VACUUM can't remove any newer than it", "It fills the WAL", "It disables indexes"], 1, "Close idle transactions and set a timeout."],
+  ["Where does InnoDB keep previous row versions?", ["In the table", "In the undo log", "In the binlog", "Nowhere"], 1, "Readers with older snapshots follow the undo chain."],
+  ["Two transactions update the same row at once under MVCC. What happens?", ["Both succeed silently", "The second waits for the first's row lock (and may fail at repeatable read or serializable)", "Both create versions and the newest wins", "The row is deleted"], 1, "MVCC frees readers, but writers still exclude each other on the same row."],
+]} />
+
+## Exercises
+
+### 1. What does each see?
+
+T1 starts (snapshot taken). T2 updates book 7's copies from 2 to 1 and commits. T1 reads book 7's copies. What does T1 see at read committed and at repeatable read?
+
+<details>
+<summary>Show the answer</summary>
+
+Read committed takes a new snapshot per statement, so T1's read (after T2's commit) sees 1. Repeatable read uses the snapshot from T1's first statement; if T1 had already run a statement before T2 committed, it sees 2.
+
+</details>
+
+### 2. Read the hidden columns
+
+In PostgreSQL, run `UPDATE books SET copies = copies + 1 WHERE id = 7;` twice and read `SELECT xmin, xmax, ctid FROM books WHERE id = 7;` after each. What changes, and why?
+
+<details>
+<summary>Show the answer</summary>
+
+`xmin` becomes the id of the updating transaction each time, and `ctid` (the tuple's page and slot) changes because a new tuple is written. `xmax` of the visible version is 0. The old tuples are still on the page until VACUUM removes them.
+
+</details>
+
+### 3. Diagnose the bloat
+
+A 2 GB `sessions` table, updated thousands of times a second, is 40 GB on disk. Autovacuum runs but nothing shrinks. What would you check?
+
+<details>
+<summary>Show the answer</summary>
+
+Long-running or idle-in-transaction sessions (`pg_stat_activity`), replication slots or standby feedback holding back the xmin horizon, and whether autovacuum keeps up (`pg_stat_user_tables.n_dead_tup`, `last_autovacuum`). Fix the blocker, tune autovacuum for that table (lower scale factor, more workers), and use `pg_repack` or `VACUUM FULL` in a quiet window to reclaim space.
+
+</details>
+
+## Build: watch row versions appear and disappear in PostgreSQL
+
+Install the `pageinspect` extension. Create a small table, insert a row, update it five times, and after each step read `heap_page_items(get_raw_page('t', 0))` to see the tuples, their `t_xmin`, `t_xmax` and `t_ctid` chain. Open a second session with a repeatable read transaction before the updates and show it still reads the old value. Then run VACUUM with and without that session open and compare the page.

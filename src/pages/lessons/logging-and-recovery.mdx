@@ -1,0 +1,172 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Logging and crash recovery"
+track: k
+module: k9
+meta: "about 55 minutes · take after Foundations 7 · write-ahead logging, fsync and durability, checkpoints, redo and undo, the ideas behind ARIES · pull the plug on a toy database in JavaScript · 3 challenges · 5-question quiz · 3 exercises"
+lede: "The power can fail at any moment: halfway through writing a page, after a commit but before the data files changed, or in the middle of a transaction. A database must come back with every committed change and none of the uncommitted ones. Learn the write-ahead log that makes this possible, why fsync matters, what checkpoints do, and how recovery replays and rolls back, then crash a toy database and recover it."
+---
+import Fig from '../../components/Fig.astro';
+import Js from '../../components/Js.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="k9-wal" wide caption="1: the change is written to the log. 2: at commit the log is forced to disk with fsync, and only then is the commit acknowledged. 3: later, a checkpoint writes the changed pages to the data files. After a crash, the log is replayed." />
+
+Three ideas carry this lesson:
+
+1. **Write-ahead rule:** a change's log record reaches disk before the changed page does, and a commit is durable once its commit record is on disk.
+2. **Recovery replays the log:** redo every logged change since the last checkpoint, then undo the changes of transactions that never committed.
+3. **Checkpoints bound recovery time** by making sure older changes are already in the data files.
+
+## Why a log?
+
+Writing changed pages straight to the data files at every commit would mean random writes all over the disk, and a crash halfway through writing a page could leave it torn. Appending small log records to one file is fast and sequential, and the log alone is enough to rebuild the changes. The data files can catch up later, in bulk.
+
+## Durability needs fsync
+
+Writing to a file usually lands in the operating system's cache, not on the disk. `fsync` forces it to stable storage. A commit is only truly durable after the log is fsynced. Settings trade safety for speed: PostgreSQL `synchronous_commit = off` and MySQL `innodb_flush_log_at_trx_commit = 2` acknowledge before the fsync, risking the last fraction of a second of commits on a crash (not corruption). **Group commit** lets many transactions share one fsync, which is how busy servers commit thousands of transactions a second.
+
+## Log records and LSNs
+
+Each record gets a **log sequence number** (LSN), its position in the log. A record says which transaction changed which page, and how: a **physical** record holds the bytes before and after; a **logical** record holds the operation. Each page stores the LSN of the last change applied to it, so recovery knows whether a logged change is already on the page.
+
+## Checkpoints
+
+A checkpoint flushes dirty pages to the data files and records "everything before LSN *X* is on disk". Recovery starts from the last checkpoint, not the beginning of time. Frequent checkpoints mean faster recovery but more writing; PostgreSQL spreads checkpoint writes out (`checkpoint_completion_target`) to avoid I/O spikes. PostgreSQL also writes a **full-page image** the first time a page changes after a checkpoint, so a torn page can be restored whole; InnoDB uses a **doublewrite buffer** for the same reason.
+
+## Recovery: redo and undo
+
+Databases let dirty pages from uncommitted transactions reach disk (**steal**) and don't force all pages at commit (**no-force**), for speed. So recovery needs both:
+
+- **Redo:** replay every logged change from the checkpoint onward, for all transactions, bringing pages to their state at the crash.
+- **Undo:** roll back the changes of transactions with no commit record, using the before-images in the log (InnoDB uses its undo log).
+
+**ARIES**, the algorithm from IBM in 1992 that most databases follow in spirit, does three passes: **analysis** (which transactions were active, which pages dirty), **redo** (repeat history exactly), **undo** (roll back the losers, logging each undo so recovery itself can crash safely). PostgreSQL skips undo entirely: thanks to MVCC, uncommitted row versions are simply invisible and cleaned up later.
+
+<Callout kind="note" title="The same log, many jobs">
+The write-ahead log also feeds replication (replicas replay it, <strong>Internals 12</strong>), point-in-time recovery (restore a backup, replay the log to a chosen moment, <strong>Practice 5</strong>) and change data capture (Debezium reads it to stream changes, <strong>Beyond 5</strong>).
+</Callout>
+
+## Try it
+
+A toy database: a key-value "disk", a log, and transactions. It runs two transactions, commits one, then "crashes" before the other commits and before any page reaches disk. Recovery redoes the committed transaction's changes and ignores the uncommitted one.
+
+<Js title="Pull the plug" code={`const disk = { a: 100, b: 200 };           // data files: still the old values
+const log = [];                            // the write-ahead log (on disk)
+const cache = { ...disk };                 // pages in memory
+
+function write(tx, key, value) { log.push({ tx, type: "set", key, before: cache[key], after: value }); cache[key] = value; }
+function commit(tx) { log.push({ tx, type: "commit" }); }     // log flushed here: the commit is durable
+
+write("T1", "a", 50);  write("T1", "b", 250);  commit("T1");  // a transfer of 50, committed
+write("T2", "a", 0);                                           // T2 never commits
+// CRASH: memory is lost, the data files were never updated
+print("disk after crash:", disk);
+
+function recover(disk, log) {
+  const state = { ...disk };
+  const committed = new Set(log.filter(r => r.type === "commit").map(r => r.tx));
+  for (const r of log) if (r.type === "set") state[r.key] = r.after;               // redo everything
+  for (const r of [...log].reverse()) if (r.type === "set" && !committed.has(r.tx)) state[r.key] = r.before;   // undo losers
+  return state;
+}
+print("after recovery:  ", recover(disk, log));`} />
+
+## Challenges
+
+<JsCh ask="Write redoOnly(disk, log), a recovery for a database that never lets uncommitted changes reach disk (no-steal): apply, in log order, only the 'set' records of transactions that have a commit record. Return the new state. The check recovers a log with one committed and one uncommitted transaction." sol={`function redoOnly(disk, log) {
+  const state = { ...disk };
+  const committed = new Set(log.filter(r => r.type === "commit").map(r => r.tx));
+  for (const r of log) if (r.type === "set" && committed.has(r.tx)) state[r.key] = r.after;
+  return state;
+}`} check={`return redoOnly({ a: 100, b: 200, c: 5 }, [
+  { tx: "T1", type: "set", key: "a", before: 100, after: 50 },
+  { tx: "T2", type: "set", key: "c", before: 5, after: 9 },
+  { tx: "T1", type: "set", key: "b", before: 200, after: 250 },
+  { tx: "T1", type: "commit" },
+  { tx: "T2", type: "set", key: "a", before: 50, after: 0 }
+]);`} start={`function redoOnly(disk, log) {
+  const state = { ...disk };
+  for (const r of log) if (r.type === "set") state[r.key] = r.after;
+  return state;
+}`} />
+
+<JsCh ask="Use page LSNs: each log record has an lsn, and each page on disk stores the lsn of the last change it contains. Write redoFrom(pages, log) that applies a committed set record only if the record's lsn is greater than the page's lsn, updating both value and lsn. Pages are { key: { value, lsn } }. Return the pages." sol={`function redoFrom(pages, log) {
+  const out = JSON.parse(JSON.stringify(pages));
+  const committed = new Set(log.filter(r => r.type === "commit").map(r => r.tx));
+  for (const r of log) {
+    if (r.type !== "set" || !committed.has(r.tx)) continue;
+    if (r.lsn > out[r.key].lsn) out[r.key] = { value: r.after, lsn: r.lsn };
+  }
+  return out;
+}`} check={`return redoFrom({ a: { value: 50, lsn: 11 }, b: { value: 200, lsn: 3 } }, [
+  { lsn: 11, tx: "T1", type: "set", key: "a", after: 50 },
+  { lsn: 12, tx: "T1", type: "set", key: "b", after: 250 },
+  { lsn: 13, tx: "T1", type: "commit" },
+  { lsn: 14, tx: "T3", type: "set", key: "a", after: 75 },
+  { lsn: 15, tx: "T3", type: "commit" }
+]);`} start={`function redoFrom(pages, log) {
+  return pages;
+}`} />
+
+<JsCh ask="Checkpoints shorten recovery: write recordsToReplay(log) returning the number of log records after the last record of type 'checkpoint' (the records recovery must read). If there's no checkpoint, it's the whole log." sol={`function recordsToReplay(log) {
+  let last = -1;
+  log.forEach((r, i) => { if (r.type === "checkpoint") last = i; });
+  return log.length - last - 1;
+}`} check={`const log = [{ type: "set" }, { type: "set" }, { type: "checkpoint" }, { type: "set" }, { type: "commit" }, { type: "checkpoint" }, { type: "set" }, { type: "set" }, { type: "commit" }];
+return [recordsToReplay(log), recordsToReplay([{ type: "set" }, { type: "commit" }])];`} start={`function recordsToReplay(log) {
+  return log.length;
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What does the write-ahead rule require?", ["Data pages are written before the log", "A change's log record is on disk before the changed page is", "No logging during commits", "Logs are written after checkpoints"], 1, "That's what lets recovery always redo or undo a change it finds on a page."],
+  ["When is a commit durable?", ["When the UPDATE runs", "When the commit record has been fsynced to disk", "At the next checkpoint", "When the page is written"], 1, "Data files can be updated much later."],
+  ["Why does recovery need undo as well as redo in InnoDB?", ["It doesn't", "Uncommitted changes may have reached the data files (steal), so they must be rolled back", "To speed up redo", "For replication only"], 1, "PostgreSQL relies on MVCC visibility instead of undo."],
+  ["What does a checkpoint guarantee?", ["A backup exists", "Changes before a certain log position are in the data files, so recovery can start there", "All transactions have ended", "The log is empty"], 1, "Recovery time then depends on how much log follows the checkpoint."],
+  ["What does synchronous_commit = off risk in PostgreSQL?", ["Corruption", "Losing the last fraction of a second of acknowledged commits after a crash", "Losing all data", "Slower commits"], 1, "The database stays consistent; it just may forget the very latest commits."],
+]} />
+
+## Exercises
+
+### 1. What survives?
+
+T1 updates x and commits; T2 updates y and doesn't commit; the power fails. The data files contain T2's change to y but not T1's change to x. What does recovery do?
+
+<details>
+<summary>Show the answer</summary>
+
+Redo replays both changes from the log (x gets T1's value, y gets T2's), then undo rolls back T2's change to y using its before-image. Result: T1's x is there, y is back to its old value.
+
+</details>
+
+### 2. Fsync and speed
+
+A benchmark shows 200 commits per second on a laptop disk but 20,000 with `synchronous_commit = off`. Explain, and name a safe way to get more throughput.
+
+<details>
+<summary>Show the answer</summary>
+
+Each commit waits for an fsync, which on a slow disk takes about 5 ms: 200 per second. Turning it off skips the wait. Safe alternatives: group commit (many concurrent transactions share an fsync, which happens automatically under load), batching work into fewer transactions, or a disk with a power-loss-protected write cache.
+
+</details>
+
+### 3. Torn pages
+
+Why would replaying a small log record onto a half-written 8 KB page not be enough, and how do PostgreSQL and InnoDB handle it?
+
+<details>
+<summary>Show the answer</summary>
+
+A crash mid-write can leave the page half old, half new: its contents are garbage, so a small change can't be applied to it. PostgreSQL logs a full-page image on the first change after each checkpoint and restores the whole page from it; InnoDB writes pages to a doublewrite buffer first, and recovers a torn page from there.
+
+</details>
+
+## Build: pull the plug on a toy database and recover it
+
+Write a small key-value store that keeps data in a file and changes in a separate append-only log file, fsyncing the log on commit. Add a checkpoint that rewrites the data file and truncates the log. Then write a test that kills the process at random moments (between log write and commit, mid-checkpoint), restarts it, runs recovery and checks that every committed transaction is present and no uncommitted one is.

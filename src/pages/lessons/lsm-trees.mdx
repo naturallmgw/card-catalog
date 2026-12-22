@@ -1,0 +1,176 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "LSM trees"
+track: k
+module: k5
+meta: "about 55 minutes · take after Internals 4 · memtables, SSTables, compaction, tombstones, bloom filters, write and read amplification · a tiny LSM store in JavaScript · 3 challenges · 5-question quiz · 3 exercises"
+lede: "B-trees update pages in place. Log-structured merge trees never do: they collect writes in memory, write them out as sorted, immutable files, and merge those files in the background. That makes writes fast and sequential, at some cost to reads. Learn the parts of an LSM tree, the trade-offs called amplification, and build a tiny LSM key-value store."
+---
+import Fig from '../../components/Fig.astro';
+import Js from '../../components/Js.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="k5-lsm" wide caption="Writes go to a log and a sorted in-memory table. When it's full it's written to disk as an immutable sorted file. Background compaction merges files into bigger ones, keeping only the newest value of each key." />
+
+Three ideas carry this lesson:
+
+1. **Never update in place.** Every write is an append: to the log, to the memtable, and later to a new file.
+2. **Reads look newest first:** memtable, then the newest file, then older ones; bloom filters skip files that can't contain the key.
+3. **Compaction pays the debt later**, merging files to keep reads fast and to drop overwritten and deleted data.
+
+## The parts
+
+- **Write-ahead log:** every write is appended first, so the memtable can be rebuilt after a crash (**Internals 9**).
+- **Memtable:** a sorted structure in memory (a skip list or balanced tree). Writes and reads of recent keys are served here.
+- **SSTable (sorted string table):** when the memtable fills (say 64 MB) it's written out as a file of key-value pairs in key order, with a small index of where each block starts and a bloom filter. SSTables are never changed after they're written.
+- **Levels:** new files land in level 0; compaction merges them into level 1, level 1 into level 2, and so on, each level about ten times bigger.
+
+## Deletes are writes too
+
+You can't remove a key from an immutable file, so a delete writes a **tombstone**: a marker saying "this key is deleted as of now". Reads that find a tombstone stop and return "not found". Compaction drops the tombstone, and the old values beneath it, once no older file could still hold the key. Lots of deletes followed by range scans can be slow until compaction catches up, a classic Cassandra problem.
+
+## Bloom filters
+
+A bloom filter is a bit array plus a few hash functions. Adding a key sets a few bits; checking a key tests them. If any bit is 0 the key is **definitely not** in the file; if all are 1 it **might** be. With about 10 bits per key, false positives are around 1%, so a read for a missing key skips almost every file.
+
+## Amplification: the three costs
+
+- **Write amplification:** each byte you write is rewritten several times by compaction (often 10 to 30 times with levelled compaction).
+- **Read amplification:** a read may check several files; bloom filters and levelling keep this low.
+- **Space amplification:** old versions and tombstones take space until compacted.
+
+Compaction strategies trade these off: **levelled** (RocksDB's default, Cassandra's LCS) keeps reads and space low and writes more; **size-tiered** (Cassandra's STCS) writes less and reads more.
+
+## LSM trees or B-trees?
+
+| | B-tree | LSM tree |
+|---|---|---|
+| writes | random page updates | sequential appends: very fast |
+| reads | one path, predictable | may check several files |
+| space | pages often part-empty | compact after compaction |
+| used by | PostgreSQL, MySQL InnoDB, SQLite | RocksDB, LevelDB, Cassandra, ScyllaDB, HBase, many time-series stores |
+
+Write-heavy workloads (events, logs, IoT, messages) favour LSM trees; read-heavy OLTP with many updates favours B-trees. MyRocks puts RocksDB under MySQL for write-heavy users.
+
+<Callout kind="note" title="Sorted files make ranges cheap">
+Because every SSTable is sorted, a range scan merges a few sorted streams: the same merge step that compaction uses. That's also why LSM stores need keys that sort meaningfully, such as user id followed by timestamp.
+</Callout>
+
+## Try it
+
+A tiny LSM store: a memtable (a Map), flushed to sorted arrays (the "SSTables") when it holds 3 keys, with reads checking newest first. Run it, then add a `del` and a `compact`.
+
+<Js title="A tiny LSM store" code={`const LIMIT = 3;
+let mem = new Map();
+const tables = [];                     // newest last; each is a sorted array of [key, value]
+const TOMB = null;                     // a tombstone
+
+function put(k, v) { mem.set(k, v); if (mem.size >= LIMIT) flush(); }
+function del(k) { put(k, TOMB); }
+function flush() {
+  tables.push([...mem.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1)));
+  mem = new Map();
+}
+function get(k) {
+  if (mem.has(k)) return mem.get(k);
+  for (let i = tables.length - 1; i >= 0; i--) {        // newest file first
+    const hit = tables[i].find(([key]) => key === k);   // real stores binary-search and use bloom filters
+    if (hit) return hit[1];
+  }
+  return undefined;
+}
+
+put("book:7", "Earthsea"); put("book:1", "Beloved"); put("book:5", "Gitanjali");   // fills and flushes
+put("book:7", "A Wizard of Earthsea"); put("book:9", "The Dispossessed");
+del("book:1");
+print("files on disk:", tables.length, "· memtable keys:", mem.size);
+print("book:7 →", get("book:7"));
+print("book:1 →", get("book:1"), "(a tombstone hides the old value)");
+print("book:5 →", get("book:5"));`} />
+
+## Challenges
+
+<JsCh ask="Write compact(tables), which merges a list of sorted [key, value] arrays (oldest first) into one sorted array that keeps only the newest value of each key and drops keys whose newest value is a tombstone (null). The check merges three small files." sol={`function compact(tables) {
+  const latest = new Map();
+  for (const t of tables) for (const [k, v] of t) latest.set(k, v);   // later files overwrite earlier ones
+  return [...latest.entries()].filter(([, v]) => v !== null).sort((a, b) => (a[0] < b[0] ? -1 : 1));
+}`} check={`return compact([
+  [["a", 1], ["c", 3], ["e", 5]],
+  [["b", 2], ["c", 30], ["e", null]],
+  [["a", 10], ["f", 6]]
+]);`} start={`function compact(tables) {
+  return tables.flat().sort((a, b) => (a[0] < b[0] ? -1 : 1));
+}`} />
+
+<JsCh ask="Build a bloom filter: makeBloom(bits) returns { add(key), mightHave(key) } using a bit array of the given size and two hash functions: h1 = sum of character codes, h2 = sum of (code × position + 1), each modulo bits. The check adds three keys to a 64-bit filter, then tests them and two absent keys." sol={`function makeBloom(bits) {
+  const arr = new Uint8Array(bits);
+  const h1 = (s) => { let h = 0; for (let i = 0; i < s.length; i++) h += s.charCodeAt(i); return h % bits; };
+  const h2 = (s) => { let h = 0; for (let i = 0; i < s.length; i++) h += s.charCodeAt(i) * (i + 1); return h % bits; };
+  return {
+    add(k) { arr[h1(k)] = 1; arr[h2(k)] = 1; },
+    mightHave(k) { return arr[h1(k)] === 1 && arr[h2(k)] === 1; }
+  };
+}`} check={`const b = makeBloom(64);
+["book:7", "book:1", "book:5"].forEach(k => b.add(k));
+return ["book:7", "book:1", "book:5", "book:2", "member:3"].map(k => b.mightHave(k));`} start={`function makeBloom(bits) {
+  return { add(k) {}, mightHave(k) { return true; } };
+}`} />
+
+<JsCh ask="Measure write amplification: a value written once is rewritten each time compaction merges it into the next level. Write writeAmp(levels, fanout) for levelled compaction where each level is fanout times bigger, using the rule of thumb amplification ≈ 1 + (levels − 1) × fanout. The check tries 4 levels with fanout 10, and 3 levels with fanout 4." sol={`function writeAmp(levels, fanout) {
+  return 1 + (levels - 1) * fanout;
+}`} check={`return [writeAmp(4, 10), writeAmp(3, 4)];`} start={`function writeAmp(levels, fanout) {
+  return levels;
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What is an SSTable?", ["A table in memory", "A sorted, immutable file of key-value pairs written from the memtable", "A lock table", "A SQL view"], 1, "It's never modified after being written; compaction writes new ones."],
+  ["How does an LSM tree delete a key?", ["It rewrites the file without the key", "It writes a tombstone, which compaction later removes along with older values", "It can't delete", "It marks the page free"], 1, "Immutable files can't be edited in place."],
+  ["A bloom filter says a key is not in a file. Can it be wrong?", ["Yes, often", "No: 'not present' is always right; only 'might be present' can be wrong", "Only for numbers", "Only after compaction"], 1, "False positives are possible; false negatives are not."],
+  ["Why are LSM trees fast for writes?", ["They skip the log", "Writes become sequential appends instead of random page updates", "They don't sort", "They use more RAM only"], 1, "The cost moves to background compaction."],
+  ["What does write amplification measure?", ["How many indexes a table has", "How many times each written byte is rewritten on disk over its life", "Network traffic", "Replication lag"], 1, "Compaction rewrites data as it moves down the levels."],
+]} />
+
+## Exercises
+
+### 1. Trace a read
+
+Memtable: `{b: 20}`. Files, newest first: F3 `{a: 1, c: tombstone}`, F2 `{c: 3, d: 4}`, F1 `{a: 0, b: 2, e: 5}`. What do get(a), get(b), get(c), get(e) return, and which files does each read?
+
+<details>
+<summary>Show the answer</summary>
+
+get(a) = 1 (memtable, F3). get(b) = 20 (memtable only). get(c) = not found (memtable, F3 has the tombstone). get(e) = 5 (memtable, F3, F2, F1). Bloom filters would let get(e) skip F3 and F2.
+
+</details>
+
+### 2. Choose a store
+
+An app logs 50,000 click events a second and reads them mostly by user and time range, rarely updating anything. B-tree or LSM?
+
+<details>
+<summary>Show the answer</summary>
+
+LSM (Cassandra, ScyllaDB, RocksDB, or a time-series store): heavy append-only writes, keys that sort by user and time, and rare updates suit it well.
+
+</details>
+
+### 3. Why does the disk fill up?
+
+After deleting half the rows in a Cassandra table, disk usage went up. Why?
+
+<details>
+<summary>Show the answer</summary>
+
+Each delete wrote a tombstone; nothing was removed yet. Space comes back only after compaction runs and the grace period for tombstones (`gc_grace_seconds`, 10 days by default) has passed.
+
+</details>
+
+## Build: a tiny LSM key-value store
+
+In the language you like, build an LSM store that persists to disk: a write-ahead log, a memtable, SSTable files with a sparse index and a bloom filter, `get`, `put`, `delete` and range `scan`, and a compaction that merges files. Recover the memtable from the log after killing the process. Then benchmark a million random writes against SQLite and compare.

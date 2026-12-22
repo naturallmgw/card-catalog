@@ -1,0 +1,134 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Inside a database server"
+track: k
+module: k1
+meta: "about 50 minutes · take after Foundations 8 · the layers of MySQL and PostgreSQL, one query followed through them · SQLite's own bytecode in the playground · 3 challenges · 5-question quiz · 3 exercises"
+lede: "A database server is a stack of parts, each with one job: accept connections, understand SQL, choose a plan, run it, and keep the data safe on disk while many users work at once. This drawer opens each part. Start here with the map, then follow one query from the moment your app sends it until the rows come back."
+---
+import Fig from '../../components/Fig.astro';
+import Sql from '../../components/Sql.astro';
+import SqlCh from '../../components/SqlCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="k1-layers" wide caption="SQL text goes down the stack: the connection handler receives it, the parser turns it into a tree, the planner chooses how to run it, and the executor runs the plan against the storage engine. The buffer pool, lock manager and log manager serve every layer." />
+
+Three ideas carry this lesson:
+
+1. **Every query passes through the same layers:** connection, parser, planner, executor, storage.
+2. **Two services keep it all correct:** locks (or versions) for concurrency, and the write-ahead log for crashes.
+3. **Memory is the fast path.** The buffer pool decides whether a query reads from RAM in microseconds or from disk in milliseconds.
+
+## Following one query
+
+Your app sends `SELECT title FROM books WHERE id = 7`.
+
+1. **Connection.** The client opened a TCP connection (port 3306 for MySQL, 5432 for PostgreSQL) and logged in. PostgreSQL starts a separate operating system **process** per connection; MySQL uses a **thread** per connection. That's why PostgreSQL apps lean on connection pools (**Practice 1**).
+2. **Parsing.** The parser checks the grammar and builds a syntax tree; the analyser looks up `books` and `title` in the **system catalogue** (the database's own tables about tables) and checks your privileges.
+3. **Rewriting.** Views are expanded into their definitions; PostgreSQL applies rules and row-level security policies here.
+4. **Planning.** The optimiser considers ways to run the query (a full scan of `books`, or a lookup in the primary key index) and estimates each one's cost from statistics. It picks the cheapest (**Internals 8**).
+5. **Execution.** The executor runs the plan as a tree of operators: here one index lookup, then fetch the row, then return the `title` column (**Internals 7**).
+6. **Storage.** The index lookup asks the buffer pool for a few pages. If they're in memory, no disk is touched (**Internals 3**); if not, they're read from the data files (**Internals 2**).
+7. **Results** go back over the connection, in the server's wire protocol, row by row or in batches.
+
+A write adds two steps: the change is recorded in the **write-ahead log** before it's acknowledged (**Internals 9**), and locks or row versions keep other transactions from seeing half of it (**Internals 10, 11**).
+
+## MySQL and PostgreSQL, side by side
+
+| Layer | MySQL | PostgreSQL |
+|---|---|---|
+| connections | one thread each | one process each |
+| storage | pluggable engines; InnoDB is the default | one built-in heap storage |
+| table layout | clustered on the primary key | heap, with separate indexes |
+| old row versions | undo log | kept in the table, cleaned by VACUUM |
+| crash log | redo log (plus the binlog for replication) | WAL, also used for replication |
+| cache | InnoDB buffer pool | shared buffers plus the OS file cache |
+
+## Background workers
+
+Servers also run work nobody asked for directly: the **checkpointer** writes dirty pages to disk; **autovacuum** (PostgreSQL) or the **purge thread** (InnoDB) removes old row versions; the **statistics collector** samples tables for the planner; **WAL senders** stream changes to replicas.
+
+## SQLite, the same layers in one library
+
+SQLite has no network layer, but it has all the others: a tokenizer and parser, a code generator that turns your SQL into a small program of **bytecode** for its virtual machine (VDBE), a B-tree layer, and a pager that caches pages and handles journaling and locks. `EXPLAIN` shows the bytecode, which makes SQLite a good place to watch the layers work.
+
+<Callout kind="tip" title="Seeing the layers yourself">
+In PostgreSQL, <code>SET debug_print_parse = on</code> and <code>debug_print_plan</code> write the parse tree and plan to the server log; <code>EXPLAIN (ANALYZE, BUFFERS)</code> shows the executor's work and buffer hits. In MySQL, <code>EXPLAIN FORMAT=TREE</code> and the performance_schema tables show the same story.
+</Callout>
+
+## Try it
+
+Run it. The first result is the plan (what the optimiser chose); the second is the bytecode program SQLite generated for the query: open the table, seek row 7, read column 1, return the row, halt.
+
+<Sql title="A query's plan and program" sql={`EXPLAIN QUERY PLAN SELECT title FROM books WHERE id = 7;
+EXPLAIN SELECT title FROM books WHERE id = 7;`} />
+
+Try the plan for `WHERE title = 'Beloved'`: with no index on title, it becomes `SCAN books`.
+
+## Challenges
+
+<SqlCh ask="Every database describes itself in its catalogue. List the names of the tables in this database from sqlite_schema (type 'table'), alphabetically." sol={`SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name;`} ordered start={`SELECT * FROM books LIMIT 1;`} />
+
+<SqlCh ask="The analyser checks columns against the catalogue. Use pragma_table_info('loans') to list each column's name, type and whether it is NOT NULL (the notnull column), in table order." sol={`SELECT name, type, "notnull" FROM pragma_table_info('loans');`} ordered start={`SELECT name FROM pragma_table_info('loans');`} />
+
+<SqlCh ask="Give the planner a better option: create an index named idx_books_title on books(title). The check shows the plan for WHERE title = 'Beloved'." sol={`CREATE INDEX idx_books_title ON books (title);`} check={`EXPLAIN QUERY PLAN SELECT * FROM books WHERE title = 'Beloved';`} start={`-- create the index here
+`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Which layer decides whether to scan a table or use an index?", ["The parser", "The planner (optimiser)", "The connection handler", "The log manager"], 1, "It compares estimated costs of the possible plans."],
+  ["What is the system catalogue?", ["A backup", "The database's own tables describing tables, columns, indexes and users", "The query cache", "A list of connections"], 1, "PostgreSQL's pg_catalog, MySQL's information_schema and data dictionary, SQLite's sqlite_schema."],
+  ["Why do PostgreSQL apps nearly always use a connection pool?", ["PostgreSQL can't accept connections", "Each connection is a separate operating system process, which is costly to start and hold", "Pools encrypt traffic", "It's required by SQL"], 1, "A pool keeps a few connections open and shares them."],
+  ["What happens before a write is acknowledged as committed?", ["The data file is rewritten", "The change is recorded in the write-ahead log", "A backup is taken", "Nothing"], 1, "The log is what makes the commit survive a crash."],
+  ["What does SQLite's EXPLAIN (without QUERY PLAN) show?", ["The parse tree", "The bytecode program its virtual machine will run", "Index statistics", "Locks"], 1, "EXPLAIN QUERY PLAN shows the higher-level plan."],
+]} />
+
+## Exercises
+
+### 1. Label the layers
+
+For `UPDATE books SET copies = copies - 1 WHERE id = 7`, write one line per layer saying what happens there.
+
+<details>
+<summary>Show the answer</summary>
+
+Connection: receives the statement on the session. Parser: builds the tree, checks `books`, `copies`, `id` and the UPDATE privilege. Planner: chooses the primary key lookup. Executor: finds row 7, computes the new value. Lock manager / MVCC: locks the row or creates a new version. Log manager: writes the change to the WAL. Buffer pool: changes the page in memory and marks it dirty. Commit: flushes the WAL; the page is written later by a checkpoint.
+
+</details>
+
+### 2. Why is it fast the second time?
+
+The same report takes 4 seconds the first time and 0.3 seconds the second. Which layer explains it?
+
+<details>
+<summary>Show the answer</summary>
+
+The buffer pool (and the operating system's file cache): the first run read pages from disk, the second found them in memory. `EXPLAIN (ANALYZE, BUFFERS)` shows `read` on the first run and `hit` on the second.
+
+</details>
+
+### 3. Catalogue queries
+
+Write the PostgreSQL query that lists all tables in the `public` schema with their estimated row counts.
+
+<details>
+<summary>Show the answer</summary>
+
+```sql
+SELECT relname, reltuples::bigint AS estimated_rows
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relkind = 'r'
+ORDER BY relname;
+```
+
+`reltuples` is the planner's estimate, refreshed by ANALYZE and VACUUM.
+
+</details>
+
+## Build: a labelled map of MySQL and PostgreSQL internals
+
+Draw your own diagram of both servers' layers (on paper or in any drawing tool), with one sentence per box. Then prove three boxes exist: in PostgreSQL, find the background processes with `ps` or `SELECT backend_type FROM pg_stat_activity`; find the WAL directory on disk; and show a buffer hit with `EXPLAIN (ANALYZE, BUFFERS)`. Do the same three in MySQL with `SHOW PROCESSLIST`, the InnoDB redo log files and `SHOW ENGINE INNODB STATUS`.

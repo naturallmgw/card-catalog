@@ -1,0 +1,158 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Partitioning and sharding"
+track: k
+module: k13
+meta: "about 55 minutes · take after Internals 12 · range versus hash partitioning, consistent hashing, rebalancing, queries across shards, secondary indexes on sharded data · a consistent-hashing ring in JavaScript · 3 challenges · 5-question quiz · 3 exercises"
+lede: "When one machine can't hold the data or take the load, the data is split into pieces spread across machines. How you split decides which queries stay fast, what happens when you add a machine, and where hot spots appear. Learn range and hash partitioning, consistent hashing, rebalancing, cross-shard queries and global indexes, then build a hash ring you can add servers to."
+---
+import Fig from '../../components/Fig.astro';
+import Js from '../../components/Js.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+export const RING = `function hash(s) {                       // a small, stable string hash (FNV-1a), 0 .. 2^32-1
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+  return h;
+}`;
+
+## The picture
+
+<Fig name="k13-ring" wide caption="A consistent-hashing ring. Servers and keys are hashed to points on a circle; each key belongs to the next server clockwise. Adding a server moves only the keys between it and its neighbour." />
+
+Three ideas carry this lesson:
+
+1. **The partition key decides where each row lives**, which queries touch one machine, and where load concentrates.
+2. **Range keeps neighbours together; hash spreads them out.** Each is good at something the other is bad at.
+3. **Rebalancing must move little data.** Consistent hashing and fixed many-partitions schemes make adding a machine cheap.
+
+## Range partitioning
+
+Each partition holds a contiguous range of keys: users A to F, G to M, … or dates by month. Range scans stay on one partition, and it's easy to see where a key lives. But skewed or growing keys create **hot spots**: today's date takes every write, and one popular range can overload its machine. Used by HBase, Bigtable, Spanner, CockroachDB, MongoDB ranged sharding and PostgreSQL range partitioning (**Design 9**).
+
+## Hash partitioning
+
+The key is hashed and the hash decides the partition. Load spreads evenly, even for sequential keys, but range queries must ask every partition. Used by Cassandra, DynamoDB, MongoDB hashed sharding, Redis Cluster (16,384 hash slots) and Citus.
+
+## Why not hash mod N?
+
+`partition = hash(key) mod N` is even, but when N changes from 4 to 5, almost every key changes partition (about 4 in 5 here), so adding a machine means moving almost all the data. Two common fixes:
+
+- **Consistent hashing:** servers sit at points on a ring; a key goes to the next server clockwise. Adding a server only takes keys from its successor. **Virtual nodes** (many points per server) even out the load. Cassandra and DynamoDB's design use this.
+- **Many fixed partitions:** create, say, 1,000 partitions up front and assign them to machines; adding a machine moves whole partitions. Redis Cluster's hash slots, Elasticsearch shards and Couchbase vBuckets work this way.
+
+## Queries across shards
+
+- A query that includes the partition key goes to **one shard** (targeted).
+- One that doesn't must go to **all shards** and merge results (scatter-gather): its cost grows with the cluster.
+- Joins between tables sharded on different keys mean moving data between machines. **Co-locating** related tables on the same key (orders and order items both by customer_id) keeps joins local. Citus calls these colocated tables; Vitess and Spanner have similar ideas.
+- Aggregates are computed per shard and combined (sum of sums, but not average of averages).
+
+## Secondary indexes on sharded data
+
+- **Local (document-partitioned) index:** each shard indexes only its own rows. Writes are cheap; queries by the indexed column scatter to every shard. MongoDB, Cassandra and Elasticsearch work this way.
+- **Global (term-partitioned) index:** the index itself is partitioned by the indexed value, so a lookup goes to one index shard. Reads are cheap; a write may update index entries on other shards, usually asynchronously. DynamoDB's GSIs are global (**Beyond 8**).
+
+<Callout kind="warn" title="Shard last">
+Sharding adds cross-shard queries, distributed transactions (<strong>Internals 14</strong>), rebalancing and operational work. Exhaust indexes, bigger machines, read replicas, caching and partitioning on one server first. Managed options (Citus, Vitess, Spanner, CockroachDB, DynamoDB, MongoDB Atlas) hide much of the work when you truly need it.
+</Callout>
+
+## Try it
+
+The lab hashes 1,000 keys onto a ring of three servers, counts how many each server owns, then adds a fourth server and counts how many keys moved. It compares that with plain hash mod N.
+
+<Js title="A consistent-hashing ring" code={`function hash(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } return h; }
+function makeRing(servers, vnodes) {
+  const points = [];
+  for (const s of servers) for (let v = 0; v < vnodes; v++) points.push([hash(s + "#" + v), s]);
+  return points.sort((a, b) => a[0] - b[0]);
+}
+function owner(ring, key) {
+  const h = hash(key);
+  for (const [p, s] of ring) if (p >= h) return s;
+  return ring[0][1];                                  // wrap around the circle
+}
+const keys = Array.from({ length: 1000 }, (_, i) => "member:" + i);
+const before = makeRing(["A", "B", "C"], 50), after = makeRing(["A", "B", "C", "D"], 50);
+const count = {}; keys.forEach(k => { const o = owner(before, k); count[o] = (count[o] || 0) + 1; });
+print("keys per server:", count);
+print("moved with consistent hashing:", keys.filter(k => owner(before, k) !== owner(after, k)).length, "of 1000");
+print("moved with hash mod N (3 → 4):", keys.filter(k => hash(k) % 3 !== hash(k) % 4).length, "of 1000");`} />
+
+## Challenges
+
+<JsCh setup={RING} ask="Write modMoves(keys, from, to) returning how many keys change partition when hash(key) mod N goes from 'from' partitions to 'to'. Use the hash function from the setup. The check uses 600 keys and 4 → 5 partitions, and 4 → 8." sol={`function modMoves(keys, from, to) {
+  return keys.filter(k => hash(k) % from !== hash(k) % to).length;
+}`} check={`const keys = Array.from({ length: 600 }, (_, i) => "k" + i);
+return [modMoves(keys, 4, 5), modMoves(keys, 4, 8)];`} start={`function modMoves(keys, from, to) {
+  return 0;
+}`} />
+
+<JsCh setup={RING} ask="Write owner(ring, key) for a ring given as an array of [point, server] pairs sorted by point: return the server of the first point greater than or equal to hash(key), wrapping to the first point if none. The check builds a three-point ring and places four keys." sol={`function owner(ring, key) {
+  const h = hash(key);
+  for (const [p, s] of ring) if (p >= h) return s;
+  return ring[0][1];
+}`} check={`const ring = [[1000000000, "A"], [2500000000, "B"], [3800000000, "C"]];
+return ["member:1", "member:2", "book:7", "loan:16"].map(k => [hash(k), owner(ring, k)]);`} start={`function owner(ring, key) {
+  return ring[0][1];
+}`} />
+
+<JsCh ask="Average of averages is wrong across shards. Write combineAvg(parts) where each part is { sum, count } from one shard, returning the true overall average. The check compares it with naively averaging each shard's average." sol={`function combineAvg(parts) {
+  const sum = parts.reduce((a, p) => a + p.sum, 0), count = parts.reduce((a, p) => a + p.count, 0);
+  return sum / count;
+}`} check={`const parts = [{ sum: 100, count: 10 }, { sum: 900, count: 30 }, { sum: 50, count: 10 }];
+const naive = parts.reduce((a, p) => a + p.sum / p.count, 0) / parts.length;
+return [combineAvg(parts), naive];`} start={`function combineAvg(parts) {
+  return parts.reduce((a, p) => a + p.sum / p.count, 0) / parts.length;
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["Which partitioning keeps range scans on one partition?", ["Hash", "Range", "Random", "Round-robin"], 1, "Neighbouring keys stay together; the risk is hot spots."],
+  ["Why is hash mod N a poor choice when the cluster grows?", ["It's uneven", "Changing N moves almost every key to a different partition", "It can't hash strings", "It needs a coordinator"], 1, "Consistent hashing or many fixed partitions move only a small share."],
+  ["What do virtual nodes do on a consistent-hashing ring?", ["Store backups", "Give each server many points, so keys spread more evenly", "Speed up hashing", "Replace replication"], 1, "With one point per server, ownership can be very uneven."],
+  ["A query filters on a column that isn't the shard key and has only local indexes. How many shards does it ask?", ["One", "All of them", "None", "Two"], 1, "Scatter-gather: its cost grows with the cluster."],
+  ["How do you compute a correct average across shards?", ["Average the shards' averages", "Sum the sums and the counts from every shard, then divide", "Take the largest shard's average", "Use the median"], 1, "Averages of differently sized groups can't simply be averaged."],
+]} />
+
+## Exercises
+
+### 1. Pick the scheme
+
+For each, choose range or hash partitioning and say why: (a) chat messages read by conversation and time; (b) user profiles looked up by user id; (c) a log table queried by time range.
+
+<details>
+<summary>Show the answer</summary>
+
+(a) Hash on conversation id with messages sorted by time inside (a compound key), so a conversation lives on one shard. (b) Hash on user id: even spread, single-key lookups. (c) Range on time (partitions by day), so time-range queries touch few partitions and old days are dropped easily; spread writes across shards by adding a hash bucket if one partition can't take the write rate.
+
+</details>
+
+### 2. Colocate
+
+Orders are sharded by `customer_id`. The order details page joins `orders` and `order_items`. How should `order_items` be sharded?
+
+<details>
+<summary>Show the answer</summary>
+
+Also by `customer_id` (store it in each item), so an order and its items are on the same shard and the join is local. Sharding items by `order_id` instead would put them on different shards from their orders.
+
+</details>
+
+### 3. How many move?
+
+With consistent hashing and 4 equal servers, you add a 5th. Roughly what share of keys move? And with 50 servers adding a 51st?
+
+<details>
+<summary>Show the answer</summary>
+
+About 1/5 (the new server's share) with 4 → 5, and about 1/51 with 50 → 51. With mod N, the share that moves is about (N) / (N + 1), most of them, in both cases.
+
+</details>
+
+## Build: a consistent-hashing ring you can add servers to
+
+Build a small library around the lab: `addServer`, `removeServer`, `ownerOf(key)` and `replicasOf(key, n)` (the next n distinct servers clockwise). Load 100,000 keys, chart the keys per server for 1, 10 and 100 virtual nodes, then add and remove servers and report how many keys move each time compared with hash mod N.

@@ -1,0 +1,6 @@
+---
+// An auto-checked JavaScript challenge. check = a function body run after the learner's code;
+// its return value must equal the answer's. setup = code run before the learner's (shared tables, helpers).
+const { ask, sol, start = '', check, setup } = Astro.props;
+---
+<div class="jsch" data-ask={ask} data-sol={sol} data-start={start} data-check={check} data-setup={setup}></div>

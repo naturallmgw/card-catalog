@@ -449,3 +449,4 @@ footer.site p { margin: .3em 0; font-size: 15px; }
 .rd-out .rl, .res .rl { margin: 0 0 8px; white-space: pre-wrap; }
 .rd-out .rp, .res .rp { color: var(--mute); }
 .rd-out .ro, .res .ro { color: var(--ink); }
+.chal .mg-out.res { padding: 12px var(--wg-pad); }

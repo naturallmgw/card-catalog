@@ -1,0 +1,159 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Distributed transactions and consensus"
+track: k
+module: k14
+meta: "about 60 minutes · take after Internals 13 · CAP and PACELC in plain words, two-phase commit and its problems, Raft, clocks, how Spanner and CockroachDB do it · two-phase commit and a Raft election in JavaScript · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Once data lives on several machines, two hard questions appear: how do several machines commit one transaction all-or-nothing, and how do they agree on anything at all when messages are delayed and machines fail? Learn what CAP and PACELC really say, how two-phase commit works and where it gets stuck, how Raft elects a leader and replicates a log safely, and how Spanner and CockroachDB build serializable SQL on top."
+---
+import Fig from '../../components/Fig.astro';
+import Js from '../../components/Js.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="k14-raft" wide caption="Raft in one picture. Every node starts as a follower. If it hears no heartbeat it becomes a candidate and asks for votes; with a majority it becomes leader. A node that sees a newer term steps back to follower. The leader's log entries commit once a majority stores them." />
+
+Three ideas carry this lesson:
+
+1. **Networks fail in ways that look like slow machines.** A node can't tell "dead" from "far away", which is what makes distributed agreement hard.
+2. **Two-phase commit makes a transaction atomic across machines**, but a crashed coordinator can leave participants stuck.
+3. **Consensus (Raft, Paxos) lets a majority agree** on a sequence of decisions and keep going while a minority is down.
+
+## CAP and PACELC in plain words
+
+**CAP:** when the network **partitions** (some nodes can't reach others), a system must choose between staying **consistent** (refusing some requests, so nobody reads stale or conflicting data) and staying **available** (answering everyone, possibly with stale or conflicting data). Without a partition, you can have both.
+
+**PACELC** adds the everyday case: if Partition, choose Availability or Consistency; **E**lse, choose **L**atency or **C**onsistency. Even with a healthy network, strong consistency costs round trips. Spanner and CockroachDB choose consistency both times (PC/EC); Cassandra and DynamoDB by default lean to availability and low latency (PA/EL), with tunable consistency (**Beyond 4**).
+
+## Two-phase commit (2PC)
+
+A coordinator runs a transaction that touches several participants (shards, or different databases):
+
+1. **Prepare:** the coordinator asks every participant "can you commit?". Each writes its changes and a *prepared* record to its log, holds its locks, and votes yes or no.
+2. **Commit or abort:** if all voted yes, the coordinator logs *commit* and tells everyone to commit; if any voted no (or timed out), it tells everyone to abort.
+
+The weakness: a participant that voted yes must wait for the decision. If the coordinator crashes after collecting votes and before sending the decision, participants are stuck holding locks (**in doubt**) until it comes back. Fixes: make the coordinator itself fault-tolerant by running it on a consensus group (what Spanner and CockroachDB do), or avoid cross-shard transactions by design. PostgreSQL exposes 2PC as `PREPARE TRANSACTION` / `COMMIT PREPARED`; XA is the standard API across different databases.
+
+## Consensus with Raft
+
+Raft keeps a replicated log identical on a group of nodes (usually 3 or 5):
+
+- **Terms:** time is divided into numbered terms, each with at most one leader.
+- **Election:** a follower that hears no heartbeat for a randomised timeout becomes a candidate, increments the term, votes for itself and asks the others. A node votes for at most one candidate per term, and only for one whose log is **at least as up to date** as its own. A majority makes a leader.
+- **Log replication:** the leader appends client commands to its log and sends them to followers; an entry is **committed** once a majority has stored it, and then it's applied to the state machine.
+- **Safety:** because any two majorities overlap, a new leader always has every committed entry.
+
+With 5 nodes, the group survives 2 failures. etcd, Consul, CockroachDB, TiKV, YugabyteDB and MongoDB's replica set protocol use Raft or close relatives; Paxos (Google's Chubby and Spanner) solves the same problem.
+
+## Clocks
+
+Machines' clocks drift, and ordering events by wall-clock time across machines is unreliable. Options: **logical clocks** (Lamport clocks, vector clocks) that order events by causality; **hybrid logical clocks** (CockroachDB, YugabyteDB) mixing physical time with a counter; and **TrueTime** in Spanner, which uses GPS and atomic clocks to give an interval of uncertainty and waits it out before committing, so timestamps order transactions correctly worldwide.
+
+## Spanner and CockroachDB
+
+Both split data into ranges, replicate each range with Paxos or Raft, run distributed transactions with two-phase commit where every participant (and the coordinator's record) is itself a replicated group, and use timestamps for MVCC snapshots. The result is SQL with serializable transactions across machines and regions, at the price of a few round trips per commit. YugabyteDB and TiDB follow similar designs.
+
+<Callout kind="tip" title="Avoid the problem when you can">
+Distributed transactions are slow and complex. Design so most transactions touch one shard (choose shard keys well, <strong>Internals 13</strong>), use the outbox pattern and idempotent consumers between services, and save cross-shard atomicity for the cases that truly need it.
+</Callout>
+
+## Try it
+
+The lab runs two-phase commit with three participants, then crashes the coordinator after the prepare phase to show the in-doubt state.
+
+<Js title="Two-phase commit" code={`function twoPhaseCommit(participants, crashAfterPrepare) {
+  const votes = participants.map(p => { p.state = p.canCommit ? "prepared" : "aborted"; return p.canCommit; });
+  print("votes:", votes.join(", "));
+  if (crashAfterPrepare) { print("coordinator crashed before deciding"); return; }
+  const decision = votes.every(v => v) ? "committed" : "aborted";
+  for (const p of participants) p.state = decision;
+  print("decision:", decision);
+}
+const run = (canCommits, crash) => {
+  const ps = canCommits.map((c, i) => ({ name: "shard" + (i + 1), canCommit: c }));
+  twoPhaseCommit(ps, crash);
+  print(ps.map(p => p.name + "=" + p.state).join("  "));
+  print("");
+};
+run([true, true, true], false);
+run([true, false, true], false);
+run([true, true, true], true);    // in doubt: prepared shards hold their locks and wait`} />
+
+## Challenges
+
+<JsCh ask="Write decide(votes, timedOut) for a 2PC coordinator: return 'commit' only when every vote is 'yes' and no participant timed out; otherwise 'abort'. timedOut is an array of participant indexes that never answered. The check runs four cases." sol={`function decide(votes, timedOut) {
+  return timedOut.length === 0 && votes.every(v => v === "yes") ? "commit" : "abort";
+}`} check={`return [decide(["yes","yes","yes"], []), decide(["yes","no","yes"], []), decide(["yes","yes"], [2]), decide([], [])];`} start={`function decide(votes, timedOut) {
+  return votes.includes("yes") ? "commit" : "abort";
+}`} />
+
+<JsCh ask="Write majority(n) (the smallest number of nodes that is more than half of n) and tolerates(n) (how many nodes can fail while a majority remains). The check tries clusters of 3, 4, 5 and 7." sol={`function majority(n) { return Math.floor(n / 2) + 1; }
+function tolerates(n) { return n - majority(n); }`} check={`return [3, 4, 5, 7].map(n => [majority(n), tolerates(n)]);`} start={`function majority(n) { return n / 2; }
+function tolerates(n) { return 1; }`} />
+
+<JsCh ask="Raft's vote rule: write grantVote(voter, candidate). A voter grants its vote only if the candidate's term is at least the voter's current term, the voter hasn't voted for someone else in that term, and the candidate's log is at least as up to date: a higher last log term, or the same last log term and a last index at least as large. Objects have term, votedFor, lastLogTerm, lastLogIndex (and candidate has id). The check tries four cases." sol={`function grantVote(voter, candidate) {
+  if (candidate.term < voter.term) return false;
+  if (candidate.term === voter.term && voter.votedFor && voter.votedFor !== candidate.id) return false;
+  if (candidate.lastLogTerm !== voter.lastLogTerm) return candidate.lastLogTerm > voter.lastLogTerm;
+  return candidate.lastLogIndex >= voter.lastLogIndex;
+}`} check={`const v = { term: 5, votedFor: null, lastLogTerm: 4, lastLogIndex: 10 };
+return [
+  grantVote(v, { id: "B", term: 5, lastLogTerm: 4, lastLogIndex: 10 }),
+  grantVote(v, { id: "B", term: 5, lastLogTerm: 4, lastLogIndex: 9 }),
+  grantVote(v, { id: "B", term: 6, lastLogTerm: 5, lastLogIndex: 2 }),
+  grantVote({ ...v, votedFor: "C" }, { id: "B", term: 5, lastLogTerm: 4, lastLogIndex: 12 })
+];`} start={`function grantVote(voter, candidate) {
+  return candidate.term >= voter.term;
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["What does CAP say a system must choose during a network partition?", ["Speed or cost", "Consistency or availability", "SQL or NoSQL", "Reads or writes"], 1, "Without a partition, both are possible; PACELC adds the latency trade-off for normal times."],
+  ["What's the main weakness of two-phase commit?", ["It's not atomic", "Participants that voted yes can be stuck holding locks if the coordinator fails before deciding", "It needs only one machine", "It allows dirty reads"], 1, "Running the coordinator on a consensus group removes the single point of failure."],
+  ["When is a Raft log entry committed?", ["When the leader writes it", "When a majority of nodes have stored it", "When every node has stored it", "After a timeout"], 1, "Majorities overlap, so a future leader must have it."],
+  ["Why does a Raft node only vote for candidates with an up-to-date log?", ["To save time", "So a newly elected leader always holds every committed entry", "For security", "To balance load"], 1, "That's the election restriction at the heart of Raft's safety."],
+  ["How many failures can a 5-node consensus group survive?", ["1", "2", "3", "4"], 1, "A majority of 5 is 3, so 2 nodes can fail."],
+]} />
+
+## Exercises
+
+### 1. In doubt
+
+A coordinator sends PREPARE to three shards; all vote yes; it logs COMMIT, sends COMMIT to shard 1, then crashes. What state is each shard in, and what happens when the coordinator restarts?
+
+<details>
+<summary>Show the answer</summary>
+
+Shard 1 committed; shards 2 and 3 are prepared and in doubt, holding locks. On restart the coordinator reads COMMIT from its log and sends COMMIT to shards 2 and 3 (participants can also ask it). Because the decision was logged before sending, the outcome is safe; it was only delayed.
+
+</details>
+
+### 2. Even numbers
+
+Why do consensus groups use 3 or 5 nodes rather than 4 or 6?
+
+<details>
+<summary>Show the answer</summary>
+
+A majority of 4 is 3, so 4 nodes tolerate 1 failure, the same as 3 nodes; 6 tolerate 2, the same as 5. The extra node adds cost and another machine that must answer, without extra fault tolerance.
+
+</details>
+
+### 3. Pick a side
+
+An online multiplayer game's chat must keep working during a network split between regions, and a message appearing late or out of order is acceptable. A bank's ledger must never show two different balances. Which side of CAP does each choose?
+
+<details>
+<summary>Show the answer</summary>
+
+Chat: availability (AP), accepting messages on both sides and merging later. Ledger: consistency (CP), refusing writes on the minority side of a partition rather than risk conflicting balances.
+
+</details>
+
+## Build: step through a Raft election and a two-phase commit
+
+Write a simulator with 5 Raft nodes exchanging messages through a queue you control: deliver, delay or drop each message by hand. Show a normal election, a split vote that resolves on retry, a leader crash and re-election, and a partitioned old leader that can't commit. Then add a 2PC coordinator whose participants are Raft groups, and show that a coordinator crash no longer leaves transactions in doubt.

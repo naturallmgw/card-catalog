@@ -1,0 +1,157 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Replication"
+track: k
+module: k12
+meta: "about 55 minutes · take after Internals 9 · leaders and followers, synchronous and asynchronous, physical and logical replication, lag, failover, multi-leader and leaderless quorums · replication simulated in JavaScript · 3 challenges · 5-question quiz · 3 exercises"
+lede: "Replication keeps copies of the data on several machines, so a failure doesn't lose it, reads can spread out, and users far away get a nearby copy. Learn how leaders ship their log to followers, what synchronous and asynchronous really trade, why replicas lag and what users see when they do, how failover works and goes wrong, and how leaderless databases use quorums."
+---
+import Fig from '../../components/Fig.astro';
+import Js from '../../components/Js.astro';
+import JsCh from '../../components/JsCh.astro';
+import Quiz from '../../components/Quiz.astro';
+import Callout from '../../components/Callout.astro';
+
+## The picture
+
+<Fig name="k12-replication" wide caption="The leader takes writes and streams its log to followers. A synchronous follower must confirm before a commit returns; an asynchronous one catches up a little later, so it can lag. Followers serve reads and can take over if the leader fails." />
+
+Three ideas carry this lesson:
+
+1. **Replication is log shipping:** followers apply the leader's log (**Internals 9**) in the same order.
+2. **Synchronous or asynchronous is a choice between durability and speed:** wait for a follower, or risk losing the newest commits on failover.
+3. **Lag is visible to users** unless you design for it: read-your-writes, monotonic reads, causal order.
+
+## Leader and followers
+
+All writes go to the **leader** (primary). It writes its log and streams it to **followers** (replicas, standbys), which replay it. Followers usually allow read-only queries. PostgreSQL streaming replication, MySQL replication, MongoDB replica sets (**MongoDB 10**) and SQL Server Always On all follow this model.
+
+## Physical or logical
+
+- **Physical** replication ships the low-level log (changes to page bytes): an exact copy of the whole server, same major version. PostgreSQL streaming replication.
+- **Logical** replication ships row changes ("insert this row into loans"): can copy selected tables, between versions, even to other systems. PostgreSQL logical replication (`CREATE PUBLICATION` / `SUBSCRIPTION`), MySQL's row-based binlog, and change data capture tools.
+
+## Synchronous or asynchronous
+
+| | commit returns when | on leader failure |
+|---|---|---|
+| asynchronous | the leader's log is on disk | recent commits not yet shipped are lost |
+| synchronous | at least one follower has the log too | nothing acknowledged is lost |
+| semi-sync / quorum | some number of followers confirm | depends on how many confirmed |
+
+Synchronous replication adds a network round trip to every commit and stalls if the synchronous follower is down, so setups usually name several candidates (`synchronous_standby_names = 'ANY 1 (s1, s2)'`).
+
+## Lag and what users see
+
+An async follower is behind by milliseconds normally, seconds or minutes under load. Problems:
+
+- **Read-your-writes:** a user saves a profile, the next page reads from a follower and shows the old one. Fix: read the user's own data from the leader for a while, or wait until the follower has replayed the leader's log position from the write.
+- **Monotonic reads:** two reads go to different followers and time seems to go backwards. Fix: stick each user to one follower.
+- **Causal order:** a reply appears before the message it answers. Fix: track dependencies, or read causally related data from one place.
+
+Monitor lag: `pg_stat_replication` (`replay_lag`) on the PostgreSQL leader; `SHOW REPLICA STATUS` (`Seconds_Behind_Source`) in MySQL.
+
+## Failover
+
+When the leader dies: detect it (timeouts), choose the most up-to-date follower, promote it, and point clients and other followers at it. Tools: Patroni for PostgreSQL, Orchestrator or Group Replication for MySQL, built into MongoDB and cloud services. Dangers: **split brain** (two nodes both believe they're leader; fencing or a consensus system prevents it), lost async commits, and timeouts too short (needless failovers) or too long (long outages).
+
+## Multi-leader and leaderless
+
+- **Multi-leader:** several nodes accept writes (one per region, or offline-first apps), and conflicts must be resolved: last-write-wins, merge functions, or CRDTs.
+- **Leaderless** (Cassandra, DynamoDB's ancestry, Riak): the client writes to several replicas and reads from several. With *N* replicas, writes confirmed by *W* and reads asking *R*, **R + W > N** means every read overlaps the latest write (**Beyond 4**). Replicas catch up with **read repair** and background **anti-entropy**.
+
+<Callout kind="tip" title="Replicas are not backups">
+A replica faithfully copies a <code>DROP TABLE</code> or a bad <code>UPDATE</code> within milliseconds. Keep real backups and point-in-time recovery (<strong>Practice 5</strong>). A delayed replica (MongoDB <code>secondaryDelaySecs</code>, PostgreSQL <code>recovery_min_apply_delay</code>) gives a window to recover from mistakes.
+</Callout>
+
+## Try it
+
+The lab simulates a leader and two async followers. Each tick the leader may take a write, and each follower applies one log entry if it has any to catch up on, but follower 2 is slow and skips every other tick. Then a user writes and immediately reads from follower 2.
+
+<Js title="Replication lag" code={`const leader = { log: [], data: {} };
+const followers = [{ name: "f1", applied: 0, data: {} }, { name: "f2", applied: 0, data: {}, slow: true }];
+
+function write(key, value) { leader.log.push({ key, value }); leader.data[key] = value; }
+function tick(t) {
+  for (const f of followers) {
+    if (f.slow && t % 2) continue;                       // f2 only works on even ticks
+    if (f.applied < leader.log.length) { const e = leader.log[f.applied++]; f.data[e.key] = e.value; }
+  }
+}
+
+for (let t = 0; t < 10; t++) { write("views", t); tick(t); }
+write("profile:3", "Nusrat J. Rahman");                   // the user saves their profile
+for (const f of followers) print(f.name, "is", leader.log.length - f.applied, "entries behind; reads profile:3 =", f.data["profile:3"] ?? "(old value)");`} />
+
+## Challenges
+
+<JsCh ask="Write lag(leaderLsn, followers) returning an object mapping each follower's name to how far behind it is (leaderLsn minus its replayed lsn). The check passes three followers." sol={`function lag(leaderLsn, followers) {
+  const out = {};
+  for (const f of followers) out[f.name] = leaderLsn - f.lsn;
+  return out;
+}`} check={`return lag(1500, [{ name: "s1", lsn: 1500 }, { name: "s2", lsn: 1470 }, { name: "s3", lsn: 900 }]);`} start={`function lag(leaderLsn, followers) {
+  return {};
+}`} />
+
+<JsCh ask="Quorums: write consistent(n, w, r) returning true when every read is guaranteed to overlap the latest acknowledged write (r + w > n). The check tries four settings for n = 3 and n = 5." sol={`function consistent(n, w, r) {
+  return r + w > n;
+}`} check={`return [consistent(3, 2, 2), consistent(3, 1, 1), consistent(5, 3, 3), consistent(5, 1, 3)];`} start={`function consistent(n, w, r) {
+  return w >= 1 && r >= 1;
+}`} />
+
+<JsCh ask="Read-your-writes: write chooseReplica(writeLsn, replicas) that returns the name of the first replica whose replayed lsn is at least writeLsn (so the user sees their own write), or 'leader' if none has caught up. The check tries two write positions." sol={`function chooseReplica(writeLsn, replicas) {
+  const r = replicas.find(x => x.lsn >= writeLsn);
+  return r ? r.name : "leader";
+}`} check={`const replicas = [{ name: "r1", lsn: 120 }, { name: "r2", lsn: 180 }];
+return [chooseReplica(150, replicas), chooseReplica(200, replicas)];`} start={`function chooseReplica(writeLsn, replicas) {
+  return replicas[0].name;
+}`} />
+
+## Check yourself
+
+<Quiz q={[
+  ["With asynchronous replication, what can be lost if the leader fails?", ["Nothing", "Commits acknowledged by the leader but not yet shipped to the follower that's promoted", "The whole database", "Only reads"], 1, "Synchronous replication closes that gap at the cost of slower commits."],
+  ["What's the difference between physical and logical replication?", ["Speed only", "Physical copies low-level page changes of the whole server; logical copies row changes and can select tables or cross versions", "Logical is for backups", "There is none"], 1, "Logical replication also feeds change data capture."],
+  ["A user saves a comment, reloads, and it's missing, then appears a second later. What's happening?", ["A bug in the app", "The reload read from a lagging replica: a read-your-writes problem", "Data loss", "A deadlock"], 1, "Read the user's own data from the leader or a caught-up replica."],
+  ["What is split brain?", ["A corrupted index", "Two nodes both acting as leader and accepting writes", "A slow replica", "Logical replication"], 1, "Fencing and consensus (Internals 14) prevent it."],
+  ["Why isn't a replica a backup?", ["It's too slow", "It copies mistakes, such as a dropped table, within moments", "It's not on disk", "It's read-only"], 1, "Backups and point-in-time recovery let you go back."],
+]} />
+
+## Exercises
+
+### 1. Choose the mode
+
+A payments service can't lose an acknowledged payment, but can tolerate 2 ms more per commit. A news site's comments can lose a few seconds of data in a rare failure but must stay fast. Which replication mode for each?
+
+<details>
+<summary>Show the answer</summary>
+
+Payments: synchronous (quorum of at least one other replica, ideally in another zone). Comments: asynchronous replication with frequent backups.
+
+</details>
+
+### 2. Spot the anomaly
+
+A dashboard reads totals from two replicas at random; sometimes refreshing shows a lower number than before. Name the problem and the fix.
+
+<details>
+<summary>Show the answer</summary>
+
+Non-monotonic reads: the second read hit a replica further behind than the first. Stick each user's session to one replica, or read from the leader.
+
+</details>
+
+### 3. Quorum design
+
+A leaderless store has 5 replicas. You want reads to be fast (ask 2 replicas). What write quorum guarantees reads see the latest write, and what does that cost?
+
+<details>
+<summary>Show the answer</summary>
+
+R + W > 5 with R = 2 means W = 4: every write must reach 4 of 5 replicas, so writes are slower and fail if 2 replicas are down.
+
+</details>
+
+## Build: set up MySQL and PostgreSQL replicas and measure lag
+
+With Docker Compose, run a PostgreSQL leader and a streaming replica, and a MySQL source and replica. Write a script that inserts rows as fast as it can on each leader while another reads `replay_lag` and `Seconds_Behind_Source` every second. Then demonstrate a read-your-writes failure by writing on the leader and immediately reading from the replica, and fix it by waiting for the replica to reach the write's log position (`pg_last_wal_replay_lsn()`).
