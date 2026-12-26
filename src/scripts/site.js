@@ -135,3 +135,17 @@ if ($('.mongopg, .mongoch, .pipeviz')) import('./mongopg.js');
 if ($('.btree, .calc')) import('./btree.js');
 if ($('.redispg, .redisch')) import('./redispg.js');
 if ($('.jslab, .jsch')) import('./jslab.js');
+
+// ---- videos: swap the thumbnail for YouTube's player only when pressed ----
+$$('.video[data-yt]').forEach((v) => {
+  const btn = $('.yt-face', v); if (!btn) return;
+  btn.addEventListener('click', () => {
+    const f = document.createElement('iframe');
+    f.src = 'https://www.youtube.com/embed/' + encodeURIComponent(v.dataset.yt) + '?autoplay=1&rel=0';
+    f.referrerPolicy = 'strict-origin-when-cross-origin';
+    f.title = btn.getAttribute('aria-label').replace(/^Play the video: /, '');
+    f.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture';
+    f.allowFullscreen = true;
+    btn.replaceWith(f);
+  });
+});

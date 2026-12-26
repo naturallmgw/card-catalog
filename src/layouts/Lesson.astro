@@ -3,6 +3,8 @@
 // whose frontmatter sets: title, track, module, meta, lede, and optionally next.
 import Base from './Base.astro';
 import { T, LEVELS, ALL, label } from '../data/curriculum.js';
+import { PICKS } from '../data/videos.js';
+import Video from '../components/Video.astro';
 const { frontmatter: f } = Astro.props;
 // previous and next lessons follow the catalogue order
 const ready = ALL.filter((m) => m.lesson);
@@ -13,6 +15,7 @@ const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
 const track = T.find((t) => t.id === f.track);
 const mod = track.mods.find((m) => m[0] === f.module);
 const [lvName] = LEVELS[mod[2]];
+const pick = PICKS[f.module];
 ---
 <Base title={`${f.title} · Card Catalog`} description={f.lede}>
   <article class={`lesson tr-${f.track}`}>
@@ -26,6 +29,7 @@ const [lvName] = LEVELS[mod[2]];
       </div>
     </div></div>
     <div class="wrap lbody">
+      {pick && <aside class="watch" aria-label="A video to watch alongside this lesson"><p class="kicker">Watch alongside</p><Video id={pick.id} note={pick.note} /></aside>}
       <div class="prose"><slot /></div>
       <div class="lfoot">
         <button class="done" type="button" data-m={f.module} aria-pressed="false">Stamp it done</button>
